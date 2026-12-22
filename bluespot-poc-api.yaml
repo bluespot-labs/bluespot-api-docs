@@ -1,0 +1,1155 @@
+openapi: 3.1.0
+
+info:
+  title: BlueSpot PoC API 명세 (초안)
+  version: 0.1.0
+  summary: 백엔드, SCOUT, TELLER·DRAFTER·JUDGE 사이에 오가는 요청과 응답
+  description: |
+    BlueSpot은 특허 데이터에서 블루스팟(유망한 기술 기회)을 찾아 연구 계획서를 쓰고 검증해 주는 서비스입니다. 이 문서는 BlueSpot PoC에서 서버끼리 주고받는 API를 정리한 것입니다.
+
+    **어디를 보면 되나요**
+    - SCOUT 담당: 태그 1, 2, 3 (SCOUT이 받는 요청)
+    - TELLER 담당: 태그 3(SCOUT에서 벡터 받기), 태그 4
+    - DRAFTER·JUDGE 담당: 태그 5
+
+    ## 구성
+    | 위치 | 구성 요소 |
+    |---|---|
+    | 채팅 LLM 서버(연구실) | 채팅 LLM(GPU). 백엔드가 API로 부릅니다. |
+    | GPU 서버(연구실) | TELLER 계산 전부(지도, 군집, 블루스팟 찾기, 생성모델 학습, 가설 쓰기)와 TELLER가 쓰는 모델 |
+    | AWS | SCOUT(LLM 포함), DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장 |
+    | AWS EC2 | 프론트·백엔드와 DB3 사용자 세션·워크플로우(같은 EC2), TELLER 창구(요청을 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
+
+    - 특허 DB(DB1·DB2)는 SCOUT만 직접 읽습니다.
+    - DB2에는 벡터가 두 벌 있습니다. SCOUT 검색용 벡터는 SCOUT 안에서만 쓰고 이 문서에 나오지 않습니다. TELLER용 P/S 벡터는 특허마다 저장된 문제(problem)·해결(solution) 문장으로 만든 벡터로, `/patents:batch-vectors`로만 나가며 모델과 차원이 고정돼 있습니다(Qwen3-Embedding-8B, 4,096차원).
+    - 엔진에 필요한 특허 메타는 백엔드가 요청에 담아 넘깁니다. TELLER만 벡터를 SCOUT에서 직접 받고, DRAFTER·JUDGE는 SCOUT을 부르지 않습니다.
+    - 백엔드가 SCOUT과 각 엔진을 부르고, 사용자가 지금 어느 단계에 있는지 관리합니다.
+    - 채팅 답은 백엔드가 연구실 채팅 LLM 서버를 API로 불러 만들고, 대화는 같은 EC2의 DB3에 저장합니다.
+    - DRAFTER·JUDGE는 외부 LLM API를 쓰고, TELLER는 GPU 서버에서 계산합니다.
+    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅 LLM, TELLER 창구(EC2) ↔ GPU 서버. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
+
+    ## 흐름
+    1. **검색·분석** (한 번에 진행)
+       1.1 사용자가 조건(기간, 국가: 한국·미국)을 버튼으로 고르고 첫 질문을 씁니다.
+       1.2 백엔드 → SCOUT `POST /search` (질문 + 조건 + 채팅 로그) → 범위 번호, 범위 안 특허 전체의 메타, 집계(연도별·국가별·IPC별·출원인별·법적 상태별 건수)를 한 번에 받습니다. SCOUT의 LLM은 채팅 로그를 읽어 검색어를 만듭니다. 성장률 같은 파생 수치는 백엔드가 집계로 계산합니다.
+       1.3 조건은 버튼으로만 바꿉니다. 바꾸면 `/search`를 다시 불러 새 범위와 새 집계를 받습니다.
+       1.4 특허 목록은 1.2에서 받은 메타로 보여 줍니다. 청구항까지 필요한 특허 한 건은 `GET /patents/{patent_id}`로 읽습니다.
+       1.5 사용자의 질문에는 백엔드가 LLM으로 답합니다(SCOUT을 부르지 않음). 채팅 로그는 다음 `/search` 때 함께 보냅니다.
+       1.6 사용자가 범위를 지우면 `DELETE /scopes/{scope_id}`를 부릅니다.
+    2. **지도와 블루스팟 (TELLER)**
+       2.1 백엔드 → TELLER `POST /maps` (범위 번호, 1.2에서 받은 범위 전체 메타, 해상도) → `map_id`. 같은 범위·같은 해상도의 끝난 결과가 있으면 그 `map_id`를 바로 돌려줍니다.
+       2.2 TELLER → SCOUT `POST /patents:batch-vectors` → TELLER용 P/S 벡터와 문제/해결 문장
+       2.3 백엔드가 `/maps/{map_id}/status`를 2초마다 묻고, 끝나면 `/maps/{map_id}/result`를 읽습니다. 도중에 취소할 수 있습니다.
+       2.4 블루스팟은 0~5개입니다. 근거 특허 메타는 TELLER가 2.1에서 받은 메타로 채워 돌려줍니다.
+       2.5 이 단계에서는 채팅을 하지 않습니다.
+    3. **계획서 (DRAFTER)**
+       3.1 사용자가 블루스팟 하나를 고르면 백엔드 → DRAFTER `POST /drafts` → `draft_id`
+       3.2 DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)만으로 계획서를 씁니다.
+       3.3 백엔드가 `/drafts/{draft_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
+    4. **검증 (JUDGE)**
+       4.1 백엔드 → JUDGE `POST /judgements` (계획서 + 그 계획서를 쓴 블루스팟) → `judgement_id`
+       4.2 JUDGE는 넘겨받은 계획서와 블루스팟만으로 평가합니다.
+       4.3 백엔드가 `/judgements/{judgement_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
+
+    ## 공통 규칙
+    - `session_id`: 사용자가 시작한 세션 하나(검색·분석부터 검증까지)의 번호. 백엔드가 UUID로 만들어 모든 호출에 보냅니다. 본문에 칸이 없는 호출은 `X-Session-Id` 헤더로 보냅니다. 받는 쪽은 로그에 남깁니다.
+    - 범위(`scope_id`)가 가리키는 특허 묶음은 만든 뒤 바뀌지 않습니다.
+    - 결과 0건은 오류가 아닌 정상 응답입니다.
+    - 오류는 HTTP 상태 코드와 오류 코드로 알립니다(아래 Error 참고).
+    - 항목 이름은 snake_case, 주소 앞에는 `/v1`을 붙입니다.
+    - 인증은 호출하는 쪽마다 다른 키를 `X-Api-Key` 헤더로 보냅니다.
+    - `x-caller`는 그 요청을 부르는 쪽입니다.
+
+    ## 주소
+    | 서비스 | 주소 |
+    |---|---|
+    | SCOUT | 아래 servers |
+    | TELLER, DRAFTER, JUDGE | 각 EC2 주소. 태그 4, 5의 요청은 해당 엔진 주소로 보냅니다. |
+
+servers:
+- url: '{scout_url}/v1'
+  description: SCOUT 주소(AWS)
+  variables:
+    scout_url:
+      default: https://scout.example.invalid
+      description: SCOUT 서버 주소
+
+tags:
+- name: 1. 백엔드 → SCOUT · 검색·분석
+  description: 조건과 질문을 받아 범위를 만들고, 범위 전체 특허 메타와 집계를 한 번에 돌려줍니다.
+- name: 2. 백엔드 → SCOUT · 범위 읽기
+  description: 범위의 조건과 특허 한 건을 읽고, 범위를 지웁니다.
+- name: 3. TELLER → SCOUT · 벡터 조회
+  description: TELLER가 특허 번호로 TELLER용 P/S 벡터(Qwen3-Embedding-8B, 4,096차원)와 문제/해결 문장을 받습니다. SCOUT 검색용 벡터와는 다른 벡터입니다.
+- name: 4. 백엔드 → TELLER
+  description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. TELLER 서버로 보냅니다.
+- name: 5. 백엔드 → DRAFTER·JUDGE
+  description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. 각 DRAFTER·JUDGE 서버로 보냅니다.
+
+security:
+- ApiKey: []
+paths:
+
+  /search:
+    post:
+      tags:
+      - 1. 백엔드 → SCOUT · 검색·분석
+      operationId: search
+      summary: '검색·분석 요청 → 범위 + 전체 특허 메타 + 집계'
+      description: |
+        사용자가 버튼·드롭다운으로 고른 조건(`conditions`, 필수)과 첫 질문 문장(`message`)을 보냅니다.
+        SCOUT은 문장으로 검색하고 조건으로 거른 뒤 범위를 만들고, 범위 안 특허 전체의 메타(`patents`, 청구항 제외)와 집계(`stats`)까지 한 번에 돌려줍니다. 백엔드는 이 메타를 화면 목록과 TELLER 요청에 그대로 씁니다. 성장률 같은 파생 계산은 백엔드가 합니다. 조건을 바꿔 다시 부르면 새 범위가 생기고, 이전 범위는 바뀌지 않습니다.
+        조건 변경은 버튼으로만 합니다. 채팅 문장은 조건을 바꾸지 않습니다.
+        `chat_log`는 SCOUT의 LLM이 읽어 검색어를 만드는 데 씁니다. SCOUT은 저장하지 않습니다.
+        결과가 0건이어도 200으로 응답합니다.
+        `base_scope_id`로 준 범위가 없으면 404 `not_found`.
+        시간 안에 검색이 끝나지 않으면 504 `timeout`.
+      x-caller: [backend]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SearchRequest'}
+            examples:
+              first:
+                summary: 첫 검색
+                value:
+                  user_id: u_001
+                  session_id: 7d0c2a4e-5b1f-4c9e-9a3d-2f6b8e1c0a77
+                  message: 온디바이스 AI 쪽 기술 공백을 찾고 싶어
+                  conditions:
+                  - {key: priority_year, value: {from: 2020}}
+                  - {key: country, value: [KR]}
+              refine:
+                summary: 조건을 바꿔 다시 검색 (앞 범위를 기준으로)
+                value:
+                  user_id: u_001
+                  session_id: 7d0c2a4e-5b1f-4c9e-9a3d-2f6b8e1c0a77
+                  message: 온디바이스 AI 쪽 기술 공백을 찾고 싶어
+                  conditions:
+                  - {key: priority_year, value: {from: 2018}}
+                  - {key: country, value: [KR, US]}
+                  base_scope_id: s_202
+      responses:
+        '200':
+          description: 범위, 전체 특허 메타, 집계
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SearchResponse'}
+              example:
+                scope:
+                  scope_id: s_202
+                  base_scope_id:
+                  query_text: 온디바이스 AI
+                  conditions:
+                  - {key: priority_year, label: 기간, value_text: 2020년 이후, value: {from: 2020}}
+                  - {key: country, label: 국가, value_text: 한국, value: [KR]}
+                  patent_count: 1620
+                  created_at: '2026-12-20T15:40:00+09:00'
+                patents:
+                - patent_id: KR102456789B1
+                  title: 저전력 NPU를 위한 연산 스케줄링 방법
+                  display_number: KR 10-2456789 B1
+                  year: 2021
+                  applicants:
+                  - 삼성전자
+                  relevance: 0.91
+                  priority_date: '2021-03-04'
+                  legal_status: registered
+                  ipc:
+                  - G06N 3/063
+                  country: KR
+                  abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법...
+                stats:
+                  patent_count: 1620
+                  family_count: 1180
+                  by_year: [{key: '2020', count: 310}, {key: '2021', count: 402}]
+                  by_country: [{key: KR, count: 1620}]
+                  by_ipc: [{key: G06N, label: 인공지능·신경망, count: 640}]
+                  by_applicant: [{key: 삼성전자, count: 212}]
+                  by_legal_status: [{key: registered, count: 820}]
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '504': {$ref: '#/components/responses/Error'}
+
+  /scopes/{scope_id}:
+    get:
+      tags: [2. 백엔드 → SCOUT · 범위 읽기]
+      operationId: getScope
+      summary: '범위의 조건과 건수'
+      x-caller: [backend]
+      parameters:
+      - $ref: '#/components/parameters/ScopeId'
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 범위
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Scope'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [2. 백엔드 → SCOUT · 범위 읽기]
+      operationId: deleteScope
+      summary: '범위 지우기'
+      description: 사용자가 화면에서 범위를 지울 때 부릅니다. 지우기 전까지는 보관합니다. 이미 이 범위로 엔진이 만든 결과는 지우지 않습니다.
+      x-caller: [backend]
+      parameters:
+      - $ref: '#/components/parameters/ScopeId'
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '204': {description: 지움}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /patents/{patent_id}:
+    get:
+      tags:
+      - 2. 백엔드 → SCOUT · 범위 읽기
+      operationId: getPatent
+      summary: '특허 한 건 (메타 + 요약)'
+      description: 화면에서 목록의 행이나 지도의 점을 눌렀을 때 백엔드가 씁니다. 청구항까지 줍니다.
+      x-caller: [backend]
+      parameters:
+      - $ref: '#/components/parameters/PatentId'
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 한 건
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PatentMeta'}
+              example:
+                patent_id: KR102456789B1
+                title: 저전력 NPU를 위한 연산 스케줄링 방법
+                display_number: KR 10-2456789 B1
+                year: 2021
+                applicants:
+                - 삼성전자
+                priority_date: '2021-03-04'
+                legal_status: registered
+                ipc:
+                - G06N 3/063
+                country: KR
+                abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법...
+                claims:
+                - 1. 신경망 연산을 수행하는 NPU에서...
+                - 2. 제1항에 있어서...
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /patents:batch-vectors:
+    post:
+      tags: [3. TELLER → SCOUT · 벡터 조회]
+      operationId: batchVectors
+      summary: 'ID 목록 → TELLER용 P/S 벡터와 문제/해결 문장 (DB2)'
+      description: |
+        GPU 서버의 TELLER가 지도·블루스팟을 만들 때 부릅니다. SCOUT 검색용 벡터가 아니라 TELLER용 P/S 벡터를 돌려줍니다.
+        - 벡터 규격(고정): `Qwen/Qwen3-Embedding-8B` revision `1d8ad4ca9b3dd8059ad90a75d4983776a23d44af`, 4,096차원, sentence-transformers, bf16, 최대 512토큰, 프롬프트 없음, float32 저장.
+        - 임베딩한 텍스트: `problem` 앞뒤 공백을 정리하고 공백 하나 뒤에 `solution`을 이은 한 문단(라벨 없음). 초록이 아닙니다.
+        - TELLER는 응답의 `model`, `revision`, `dim`이 위와 다르면 작업을 failed(`vector_spec_mismatch`)로 끝냅니다.
+        - 벡터는 JSON 숫자 배열이 아니라 `vector_b64`(float32 little-endian 4,096개를 base64로)로 보냅니다. 숫자 배열보다 약 1/5 크기입니다.
+        - 한 번에 1,000개까지 받으므로 범위가 크면 나눠서 부릅니다. P/S 벡터가 없는 번호는 `missing`에 담습니다.
+      x-caller: [teller]
+      parameters:
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchRequest'}
+            example:
+              patent_ids:
+              - KR102456789B1
+              - US11823456B2
+              - KR100000000B1
+      responses:
+        '200':
+          description: TELLER용 P/S 벡터와 문제/해결 문장 (예시의 vector_b64는 앞부분만 적음)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TellerVectorsResponse'}
+              example:
+                model: Qwen/Qwen3-Embedding-8B
+                revision: 1d8ad4ca9b3dd8059ad90a75d4983776a23d44af
+                dim: 4096
+                dtype: float32
+                items:
+                - patent_id: KR102456789B1
+                  family_id: '61234567'
+                  problem: 저전력 NPU에서 연산 순서가 고정돼 있어 전력 소모가 크다.
+                  solution: 연산 그래프를 분석해 메모리 접근이 적은 순서로 연산을 다시 배치한다.
+                  vector_b64: 'AAAgPwAAgL4AAKA9...'
+                - patent_id: US11823456B2
+                  family_id: '70011223'
+                  problem: Edge devices exchange full models during distributed training, which uses too much bandwidth.
+                  solution: Each device sends only a partition of the model and aggregates partitions from its peers.
+                  vector_b64: 'AACAPgAAAL8AAIA+...'
+                missing:
+                - KR100000000B1
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /maps:
+    servers:
+    - url: '{teller_url}/v1'
+      description: TELLER 주소(AWS EC2)
+      variables:
+        teller_url:
+          default: https://teller.example.invalid
+          description: TELLER 서버 주소
+    post:
+      tags: [4. 백엔드 → TELLER]
+      operationId: tellerStartMap
+      summary: '백엔드 → TELLER: 지도 만들기 시작'
+      description: |
+        백엔드가 `POST /search`로 받은 범위 전체 메타를 `patents`에 담아 보냅니다.
+        TELLER(GPU 서버)는 그 특허 번호로 SCOUT에서 TELLER용 P/S 벡터를 받아 처리하고, 블루스팟의 근거 특허 메타는 받은 `patents`에서 채웁니다. 백엔드는 `map_id`로 진행 상황을 묻다가 끝나면 결과를 읽습니다.
+        같은 특허 패밀리가 여러 건 있으면 TELLER가 패밀리당 한 건만 씁니다.
+        같은 `scope_id`와 `resolution`으로 이미 done인 결과가 있으면 새로 계산하지 않고 200으로 그 `map_id`를 돌려줍니다(범위는 바뀌지 않고 TELLER는 시드를 고정하므로 결과가 같습니다). 새로 시작하면 202입니다.
+      x-caller: [backend]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, session_id, scope_id, patents]
+              properties:
+                user_id: {type: string}
+                session_id: {$ref: '#/components/schemas/SessionId'}
+                scope_id: {type: string, description: 이 메타가 나온 SCOUT 범위 번호}
+                patents:
+                  type: array
+                  description: 범위 전체 특허 메타
+                  items: {$ref: '#/components/schemas/PatentMeta'}
+                resolution:
+                  type: string
+                  enum: [coarse, default, fine]
+                  default: default
+                  description: 해상도. 지도를 나누는 격자의 촘촘함입니다. coarse 거침, default 기본, fine 세밀. 세밀할수록 더 좁고 구체적인 자리까지 블루스팟 후보로 봅니다.
+            example:
+              user_id: u_001
+              session_id: 7d0c2a4e-5b1f-4c9e-9a3d-2f6b8e1c0a77
+              scope_id: s_202
+              patents:
+              - {patent_id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, display_number: KR 10-2456789 B1, year: 2021, applicants: [삼성전자], priority_date: '2021-03-04', legal_status: registered, ipc: [G06N 3/063], country: KR, abstract: 저전력 NPU에서...}
+              resolution: default
+      responses:
+        '200':
+          description: 같은 범위·해상도의 끝난 결과를 다시 씀
+          content: &id001
+            application/json:
+              schema:
+                type: object
+                required: [map_id, reused]
+                properties:
+                  map_id: {type: string, examples: [m_301]}
+                  reused: {type: boolean, description: 끝난 결과를 다시 쓰면 true}
+        '202':
+          description: 새로 시작함
+          content: *id001
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /maps/{map_id}/status:
+    servers:
+    - url: '{teller_url}/v1'
+      description: TELLER 주소(AWS EC2)
+      variables:
+        teller_url:
+          default: https://teller.example.invalid
+          description: TELLER 서버 주소
+    get:
+      tags: [4. 백엔드 → TELLER]
+      operationId: tellerGetStatus
+      summary: '백엔드 ← TELLER: 지도 진행 상황'
+      description: |
+        백엔드가 **2초마다** 다시 물어 화면에 진행 상황을 보여 줍니다.
+        `status`가 `done`이 되면 `/result`를 읽습니다.
+
+        `status`가 `queued`일 때 `stage`는 `waiting`, `running`일 때는 나머지 여섯 단계 중 하나입니다. 끝 상태(done·failed·cancelled)에서는 null입니다.
+        단계(`stage`)는 일곱 가지이며 아래 순서로 진행합니다. 오래 걸리는 단계는 `training_model`(범위 1,000건당 약 35초)과 `writing_hypotheses`입니다.
+        `progress`는 작업 전체의 진행률(0~1)로, 화면의 진행 막대에 씁니다. 단계가 바뀌어도 줄어들지 않습니다.
+        | stage | 뜻 | 화면 문구 |
+        |---|---|---|
+        | waiting | 대기 중 | 대기 중 |
+        | fetching_data | 데이터 받는 중(SCOUT에서 P/S 벡터 받기) | 데이터 받는 중 |
+        | drawing_map | 지도 그리는 중(좌표 계산) | 지도 그리는 중 |
+        | clustering | 영역 나누는 중(군집과 이름) | 지도 그리는 중 |
+        | finding_spots | 블루스팟 후보 찾는 중(격자 칸 평가) | 블루스팟 찾는 중 |
+        | training_model | 생성모델 학습 중(이 범위에 맞춰 학습) | 블루스팟 찾는 중 |
+        | writing_hypotheses | 가설 쓰는 중 | 블루스팟 찾는 중 |
+
+        failed일 때 `error`에는 아래 코드 중 하나를 적습니다.
+        - `insufficient_data`: P/S 벡터가 있는 특허(패밀리 기준)가 100건보다 적어 지도를 만들 수 없음. 최소 건수 100건은 PoC 값이며 시험 뒤 조정합니다
+        - `vector_spec_mismatch`: SCOUT이 돌려준 벡터의 모델·revision·차원이 고정 규격과 다름
+        - `internal_error`: 그 밖의 내부 오류
+      x-caller: [backend]
+      parameters:
+      - {name: map_id, in: path, required: true, schema: {type: string}, example: m_301}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 진행 상황
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [map_id, status]
+                properties:
+                  map_id: {type: string}
+                  status: {$ref: '#/components/schemas/JobStatus'}
+                  stage:
+                    type: [string, 'null']
+                    enum: [waiting, fetching_data, drawing_map, clustering, finding_spots, training_model, writing_hypotheses, null]
+                    description: 지금 단계(queued면 waiting)
+                  error: {type: [string, 'null'], enum: [insufficient_data, vector_spec_mismatch, internal_error, null], description: failed일 때 이유 코드}
+                  progress: {type: [number, 'null'], minimum: 0, maximum: 1, description: 전체 진행률. 알 수 없으면 null}
+              example: {map_id: m_301, status: running, stage: training_model, progress: 0.42, error: null}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /maps/{map_id}/cancel:
+    servers:
+    - url: '{teller_url}/v1'
+      description: TELLER 주소(AWS EC2)
+      variables:
+        teller_url:
+          default: https://teller.example.invalid
+          description: TELLER 서버 주소
+    post:
+      tags: [4. 백엔드 → TELLER]
+      operationId: tellerCancel
+      summary: '백엔드 → TELLER: 지도 만들기 취소'
+      description: '이미 끝난 작업이면 아무것도 바꾸지 않습니다. 취소하면 status가 cancelled가 되고, 그때까지 찾은 결과는 버립니다.'
+      x-caller: [backend]
+      parameters:
+      - {name: map_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '202': {description: 취소 요청 받음}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /maps/{map_id}/result:
+    servers:
+    - url: '{teller_url}/v1'
+      description: TELLER 주소(AWS EC2)
+      variables:
+        teller_url:
+          default: https://teller.example.invalid
+          description: TELLER 서버 주소
+    get:
+      tags: [4. 백엔드 → TELLER]
+      operationId: tellerGetResult
+      summary: '백엔드 ← TELLER: 지도 결과'
+      description: |
+        결과는 특허 좌표·밀도·군집 소속, 군집 레벨과 이름, 블루스팟 0~5개입니다. 블루스팟마다 가설(영어 원문과 한국어 번역), 키워드, 인용 특허 번호, 근거 특허 메타가 있습니다.
+        **좌표는 가로·세로 0~100**이고(특허와 블루스팟이 같은 기준), **블루스팟은 유망한 순서로 1번부터** 옵니다.
+        블루스팟은 가설 검수를 통과한 것만 옵니다. 5개보다 적거나 0개여도 정상입니다.
+        P/S 벡터가 없거나 같은 패밀리의 다른 특허가 대신 들어가 지도에 넣지 못한 특허는 `excluded_patent_ids`에 옵니다. 그래서 지도의 점 수는 범위의 특허 수보다 적을 수 있습니다.
+        아직 다 만들지 못했으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`.
+      x-caller: [backend]
+      parameters:
+      - {name: map_id, in: path, required: true, schema: {type: string}, example: m_301}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 지도 결과
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MapResult'}
+              example:
+                map_id: m_301
+                scope_id: s_202
+                resolution: default
+                cluster_method: {name: ward, version: '2026-12-18'}
+                cluster_levels:
+                - level: 0
+                  is_default: false
+                  clusters:
+                  - {cluster_id: c0-0, name: NPU 연산 효율화, size: 612, parent_id: null}
+                  - {cluster_id: c0-1, name: 온디바이스 학습, size: 418, parent_id: null}
+                - level: 1
+                  is_default: true
+                  clusters:
+                  - {cluster_id: c1-0, name: 저전력 NPU 스케줄링, size: 330, parent_id: c0-0}
+                  - {cluster_id: c1-1, name: 양자화와 정확도 보정, size: 282, parent_id: c0-0}
+                  - {cluster_id: c1-2, name: 연합학습 통신 절감, size: 418, parent_id: c0-1}
+                patents:
+                - {patent_id: KR102456789B1, x: 12.4, y: 55.1, density: 0.82, cluster_ids: [c0-0, c1-0]}
+                - {patent_id: US11823456B2, x: 40.2, y: 18.7, density: 0.35, cluster_ids: [c0-1, c1-2]}
+                excluded_patent_ids: [KR100000000B1]
+                spots:
+                - spot_index: 1
+                  x: 33.0
+                  y: 61.5
+                  density_zone: C
+                  hypothesis_en: We propose a scheduling method for low-power NPUs that skips sparse operations at run time [KR102456789B1] ...
+                  hypothesis_ko: 저전력 NPU에서 희소 연산을 실행 중에 건너뛰는 스케줄링 방법을 제안한다 [KR102456789B1] ...
+                  keywords: [희소 연산, NPU 스케줄링, 동적 프루닝]
+                  cited_patent_ids: [KR102456789B1, KR102511234B1]
+                  neighbor_patents:
+                  - {patent_id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, display_number: KR 10-2456789 B1, year: 2021, applicants: [삼성전자], priority_date: '2021-03-04', legal_status: registered, ipc: [G06N 3/063], country: KR, abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법..., grounding_role: problem}
+                  - {patent_id: KR102511234B1, title: 양자화 신경망의 보정 방법, display_number: KR 10-2511234 B1, year: 2023, applicants: [LG전자], priority_date: '2022-05-11', legal_status: registered, ipc: [G06N 3/0495], country: KR, abstract: 양자화로 떨어진 신경망 정확도를 보정하는 방법..., grounding_role: solution}
+                - spot_index: 2
+                  x: 58.2
+                  y: 24.0
+                  density_zone: D
+                  hypothesis_en: We propose a partitioned model transfer scheme that reduces communication in on-device federated learning [US11823456B2] ...
+                  hypothesis_ko: 온디바이스 연합학습의 통신량을 줄이는 모델 분할 전송 방식을 제안한다 [US11823456B2] ...
+                  keywords: [연합학습, 모델 분할, 통신 압축]
+                  cited_patent_ids: [US11823456B2]
+                  neighbor_patents:
+                  - {patent_id: US11823456B2, title: 엣지 장치용 분산 학습 시스템, display_number: 'US 11,823,456 B2', year: 2022, applicants: [Qualcomm], priority_date: '2021-07-19', legal_status: registered, ipc: [G06N 3/098], country: US, abstract: 엣지 장치들이 모델 일부만 주고받으며 함께 학습하는 시스템..., grounding_role: both}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /drafts:
+    servers:
+    - url: '{drafter_url}/v1'
+      description: DRAFTER 주소(AWS EC2)
+      variables:
+        drafter_url:
+          default: https://drafter.example.invalid
+          description: DRAFTER 서버 주소
+    post:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: drafterStart
+      summary: '백엔드 → DRAFTER: 블루스팟 하나로 계획서 쓰기 시작'
+      description: |
+        사용자가 고른 블루스팟 하나(TELLER 출력 그대로)를 넘깁니다.
+        DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)만으로 외부 LLM API를 써서 계획서를 씁니다.
+        LLM이 길게 쓰는 일이라 TELLER처럼 번호를 바로 받고, `/status`를 묻다가 끝나면 `/result`를 읽습니다.
+      x-caller: [backend]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, session_id, spot]
+              properties:
+                user_id: {type: string}
+                session_id: {$ref: '#/components/schemas/SessionId'}
+                map_id: {type: string}
+                spot: {$ref: '#/components/schemas/BlueSpot'}
+      responses:
+        '202':
+          description: 시작함
+          content:
+            application/json:
+              schema: {type: object, required: [draft_id], properties: {draft_id: {type: string, examples: [d_401]}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /drafts/{draft_id}/status:
+    servers:
+    - url: '{drafter_url}/v1'
+      description: DRAFTER 주소(AWS EC2)
+      variables:
+        drafter_url:
+          default: https://drafter.example.invalid
+          description: DRAFTER 서버 주소
+    get:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: drafterGetStatus
+      summary: '백엔드 ← DRAFTER: 진행 상황'
+      description: '2초마다 묻습니다. 단계는 나누지 않고 status만 줍니다.'
+      x-caller: [backend]
+      parameters:
+      - {name: draft_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 진행 상황
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [draft_id, status]
+                properties:
+                  draft_id: {type: string}
+                  status: {$ref: '#/components/schemas/JobStatus'}
+                  error: {type: [string, 'null']}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /drafts/{draft_id}/cancel:
+    servers:
+    - url: '{drafter_url}/v1'
+      description: DRAFTER 주소(AWS EC2)
+      variables:
+        drafter_url:
+          default: https://drafter.example.invalid
+          description: DRAFTER 서버 주소
+    post:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: drafterCancel
+      summary: '백엔드 → DRAFTER: 취소'
+      description: 이미 끝난 작업이면 아무것도 바꾸지 않습니다. 취소하면 status가 cancelled가 되고, 그때까지 만든 결과는 버립니다.
+      x-caller: [backend]
+      parameters:
+      - {name: draft_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '202': {description: 취소 요청 받음}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /drafts/{draft_id}/result:
+    servers:
+    - url: '{drafter_url}/v1'
+      description: DRAFTER 주소(AWS EC2)
+      variables:
+        drafter_url:
+          default: https://drafter.example.invalid
+          description: DRAFTER 서버 주소
+    get:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: drafterGetResult
+      summary: '백엔드 ← DRAFTER: 계획서'
+      description: '아직 끝나지 않았으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`.'
+      x-caller: [backend]
+      parameters:
+      - {name: draft_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 계획서
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DraftResult'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /judgements:
+    servers:
+    - url: '{judge_url}/v1'
+      description: JUDGE 주소(AWS EC2)
+      variables:
+        judge_url:
+          default: https://judge.example.invalid
+          description: JUDGE 서버 주소
+    post:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: judgeStart
+      summary: '백엔드 → JUDGE: 계획서 검증 시작'
+      description: |
+        DRAFTER 출력(`DraftResult`)과 그 계획서를 쓴 블루스팟(`spot`, DRAFTER에 넘긴 것과 같음)을 넘깁니다.
+        JUDGE는 넘겨받은 계획서와 블루스팟만으로 외부 LLM API를 써서 평가합니다. 진행 방식은 DRAFTER와 같습니다.
+      x-caller: [backend]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - user_id
+              - session_id
+              - draft
+              - spot
+              properties:
+                user_id: {type: string}
+                session_id: {$ref: '#/components/schemas/SessionId'}
+                draft: {$ref: '#/components/schemas/DraftResult'}
+                spot: {$ref: '#/components/schemas/BlueSpot'}
+      responses:
+        '202':
+          description: 시작함
+          content:
+            application/json:
+              schema: {type: object, required: [judgement_id], properties: {judgement_id: {type: string, examples: [j_501]}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /judgements/{judgement_id}/status:
+    servers:
+    - url: '{judge_url}/v1'
+      description: JUDGE 주소(AWS EC2)
+      variables:
+        judge_url:
+          default: https://judge.example.invalid
+          description: JUDGE 서버 주소
+    get:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: judgeGetStatus
+      summary: '백엔드 ← JUDGE: 진행 상황'
+      description: '2초마다 묻습니다.'
+      x-caller: [backend]
+      parameters:
+      - {name: judgement_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 진행 상황
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [judgement_id, status]
+                properties:
+                  judgement_id: {type: string}
+                  status: {$ref: '#/components/schemas/JobStatus'}
+                  error: {type: [string, 'null']}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /judgements/{judgement_id}/cancel:
+    servers:
+    - url: '{judge_url}/v1'
+      description: JUDGE 주소(AWS EC2)
+      variables:
+        judge_url:
+          default: https://judge.example.invalid
+          description: JUDGE 서버 주소
+    post:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: judgeCancel
+      summary: '백엔드 → JUDGE: 취소'
+      description: 이미 끝난 작업이면 아무것도 바꾸지 않습니다. 취소하면 status가 cancelled가 되고, 그때까지 만든 결과는 버립니다.
+      x-caller: [backend]
+      parameters:
+      - {name: judgement_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '202': {description: 취소 요청 받음}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /judgements/{judgement_id}/result:
+    servers:
+    - url: '{judge_url}/v1'
+      description: JUDGE 주소(AWS EC2)
+      variables:
+        judge_url:
+          default: https://judge.example.invalid
+          description: JUDGE 서버 주소
+    get:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: judgeGetResult
+      summary: '백엔드 ← JUDGE: 검증 결과'
+      description: '아직 끝나지 않았으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`.'
+      x-caller: [backend]
+      parameters:
+      - {name: judgement_id, in: path, required: true, schema: {type: string}}
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      responses:
+        '200':
+          description: 검증 결과
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JudgeResult'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+components:
+  securitySchemes:
+    ApiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: '호출하는 쪽(백엔드, 엔진)마다 다른 고정 키. HTTPS로만 보냅니다.'
+
+  parameters:
+    ScopeId:
+      name: scope_id
+      in: path
+      required: true
+      description: 범위 번호
+      schema: {type: string}
+      example: s_202
+    PatentId:
+      name: patent_id
+      in: path
+      required: true
+      description: 특허 식별 번호. DB의 특허 고유 번호입니다.
+      schema: {type: string}
+      example: KR102456789B1
+
+    SessionIdHeader:
+      name: X-Session-Id
+      in: header
+      required: true
+      description: 세션 번호(session_id). 본문에 session_id가 없는 호출에 붙입니다.
+      schema: {type: string, format: uuid}
+  responses:
+    Error:
+      description: |
+        오류. 0건은 오류가 아닙니다.
+        - 400 invalid_request: 요청 모양이 잘못됨
+        - 401 unauthorized: 키가 없거나 틀림
+        - 404 not_found: 없는 번호
+        - 409 not_ready: 작업이 아직 끝나지 않음 / 409 job_failed: 작업이 failed·cancelled로 끝나 결과가 없음
+        - 500 internal_error: 서버 내부 오류
+        - 504 timeout: 시간 초과
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            code: not_found
+            message: scope s_999 not found
+
+  schemas:
+    SessionId:
+      type: string
+      format: uuid
+      description: 세션 번호. 사용자가 한 번 시작한 세션(검색·분석부터 지도, 계획서, 검증까지 한 묶음)의 번호. 백엔드가 작업을 시작할 때 UUID로 만들어 모든 호출에 같이 보냅니다. SCOUT과 엔진은 받아서 로그에 남깁니다.
+      examples: [7d0c2a4e-5b1f-4c9e-9a3d-2f6b8e1c0a77]
+
+    SearchRequest:
+      type: object
+      required: [user_id, session_id, message, conditions]
+      properties:
+        user_id: {type: string}
+        session_id: {$ref: '#/components/schemas/SessionId'}
+        message:
+          type: string
+          description: 사용자가 쓴 첫 질문 그대로. 백엔드는 해석하지 않습니다.
+        conditions:
+          type: array
+          description: 버튼·드롭다운으로 고른 조건. 기간과 국가 두 가지.
+          items: {$ref: '#/components/schemas/ConditionInput'}
+        base_scope_id:
+          type: [string, 'null']
+          description: 앞 범위에서 조건을 바꾸는 경우 그 범위 번호. 없으면 새로 검색합니다.
+        chat_log:
+          type: array
+          description: 지금까지의 채팅 로그 전부(백엔드는 자르지 않음). 첫 검색이면 빈 배열. SCOUT의 LLM이 읽어 검색어에 씁니다. 너무 길면 SCOUT이 오래된 것부터 잘라 씁니다. `/search`를 부를 때만 보냅니다.
+          items: {$ref: '#/components/schemas/ChatTurn'}
+        top_n: {type: integer, minimum: 1, maximum: 100, default: 20, description: 집계에서 IPC별·출원인별 상위 몇 개까지 받을지}
+
+    SearchResponse:
+      type: object
+      required:
+      - scope
+      - patents
+      - stats
+      properties:
+        scope: {$ref: '#/components/schemas/Scope'}
+        patents:
+          type: array
+          description: 범위 안 특허 전체의 메타(청구항 제외). 관련도 높은 순.
+          items:
+            $ref: '#/components/schemas/PatentMeta'
+        stats: {$ref: '#/components/schemas/ScopeStats'}
+
+    Scope:
+      type: object
+      required: [scope_id, conditions, patent_count, created_at]
+      properties:
+        scope_id:
+          type: string
+          description: 범위 번호. 가리키는 특허 집합은 만든 때 그대로이며 DB가 갱신돼도 바뀌지 않습니다.
+        base_scope_id: {type: [string, 'null']}
+        query_text:
+          type: string
+          description: SCOUT이 문장에서 읽은 검색 주제
+        conditions:
+          type: array
+          description: 조건 목록. 비어 있으면 조건 없음.
+          items: {$ref: '#/components/schemas/Condition'}
+        patent_count: {type: integer}
+        created_at: {type: string, format: date-time}
+
+    ConditionInput:
+      type: object
+      required: [key, value]
+      description: 화면에서 고른 조건 하나. PoC에서는 기간과 국가 두 가지뿐입니다.
+      properties:
+        key:
+          type: string
+          enum: [priority_year, country]
+          description: priority_year 기간(최초 우선일 연도), country 국가
+        value:
+          description: priority_year는 PeriodValue, country는 CountryValue
+      oneOf:
+      - required: [key, value]
+        properties:
+          key: {const: priority_year}
+          value: {$ref: '#/components/schemas/PeriodValue'}
+      - required: [key, value]
+        properties:
+          key: {const: country}
+          value: {$ref: '#/components/schemas/CountryValue'}
+
+    Condition:
+      type: object
+      required: [key, label, value_text]
+      description: 범위에 걸린 조건(SCOUT이 돌려줌). 화면은 label과 value_text를 그대로 보여 줍니다.
+      properties:
+        key: {type: string, examples: [priority_year]}
+        label: {type: string, examples: [기간]}
+        value_text: {type: string, examples: [2020년 이후]}
+        value:
+          description: 고른 조건 값 그대로(ConditionInput.value와 같은 모양)
+          oneOf:
+          - {$ref: '#/components/schemas/PeriodValue'}
+          - {$ref: '#/components/schemas/CountryValue'}
+
+    PatentSummary:
+      type: object
+      required: [patent_id, title]
+      properties:
+        patent_id: {type: string}
+        title: {type: string}
+        display_number:
+          type: [string, 'null']
+          description: 화면에 보이는 특허 번호
+        year: {type: [integer, 'null'], description: 최초 우선일 연도}
+        applicants: {type: array, items: {type: string}}
+        relevance: {type: [number, 'null'], description: '검색 관련도(0~1, 클수록 관련 높음)'}
+
+    PatentMeta:
+      description: DB1 메타.
+      allOf:
+      - $ref: '#/components/schemas/PatentSummary'
+      - type: object
+        properties:
+          abstract: {type: [string, 'null']}
+          keywords: {type: array, items: {type: string}}
+          source_url: {type: [string, 'null']}
+          priority_date: {type: string, format: date, description: 최초 우선일}
+          legal_status: {type: string, enum: [registered, pending, lapsed, rejected], description: 등록·공개(심사 중)·소멸·거절}
+          ipc: {type: array, items: {type: string}}
+          country: {type: string, enum: [KR, US], description: 국가 코드}
+          claims: {type: array, items: {type: string}, description: 청구항(특허 한 건 조회 때만)}
+
+    BatchRequest:
+      type: object
+      required: [patent_ids]
+      properties:
+        patent_ids:
+          type: array
+          maxItems: 1000
+          description: 한 번에 1,000개까지
+          items: {type: string}
+
+    JobStatus:
+      type: string
+      enum: [queued, running, done, failed, cancelled]
+      description: TELLER·DRAFTER·JUDGE 작업 상태. 끝 상태는 done·failed·cancelled.
+
+    DraftResult:
+      type: object
+      required:
+      - draft_id
+      - content
+      description: DRAFTER가 쓴 계획서.
+      properties:
+        draft_id: {type: string}
+        spot_index: {type: integer, description: 계획서를 쓴 블루스팟 번호}
+        content: {type: object, description: 계획서 내용}
+
+    JudgeResult:
+      type: object
+      required:
+      - judgement_id
+      - content
+      description: JUDGE의 검증 결과.
+      properties:
+        judgement_id: {type: string}
+        draft_id: {type: string}
+        content: {type: object, description: 검증 결과}
+
+    MapResult:
+      type: object
+      required: [map_id, scope_id, resolution, cluster_method, cluster_levels, patents, excluded_patent_ids, spots]
+      properties:
+        map_id: {type: string}
+        scope_id: {type: string}
+        resolution: {type: string, enum: [coarse, default, fine]}
+        cluster_method:
+          type: object
+          required: [name, version]
+          description: 이 결과를 만든 군집 방법(표시·기록용). 화면 동작은 이 값에 기대지 않습니다.
+          properties:
+            name: {type: string, examples: [ward]}
+            version: {type: string, examples: ['2026-12-18']}
+        cluster_levels:
+          type: array
+          minItems: 1
+          description: |
+            군집 레벨. 거친 레벨부터 세밀한 레벨 순서이며, 레벨 수는 군집 방법에 따라 다릅니다.
+            위아래 레벨이 포개지는 방법이면 `parent_id`로 이어지고, 그렇지 않으면 `parent_id`가 null입니다.
+          items:
+            type: object
+            required: [level, is_default, clusters]
+            properties:
+              level: {type: integer, minimum: 0, description: 0이 가장 거친 레벨}
+              is_default: {type: boolean, description: 화면이 처음 보여 줄 레벨. 한 레벨만 true}
+              clusters:
+                type: array
+                items:
+                  type: object
+                  required: [cluster_id, name, size]
+                  properties:
+                    cluster_id: {type: string, description: 결과 안에서 유일한 번호}
+                    name: {type: string, description: 군집 이름(한국어). 같은 레벨 안에서 겹치지 않음}
+                    size: {type: integer, description: 군집에 속한 특허 수}
+                    parent_id: {type: [string, 'null'], description: 한 단계 위 레벨의 군집 번호}
+        patents:
+          type: array
+          description: 지도에 넣은 특허의 좌표(패밀리당 한 건)
+          items:
+            type: object
+            required: [patent_id, x, y, density, cluster_ids]
+            properties:
+              patent_id: {type: string}
+              x: {type: number, minimum: 0, maximum: 100}
+              y: {type: number, minimum: 0, maximum: 100}
+              density: {type: number, minimum: 0, maximum: 1, description: 그 자리의 지도 밀도(1이 가장 촘촘함). 화면에서 점의 진하기로 씁니다.}
+              cluster_ids:
+                type: array
+                description: cluster_levels와 같은 순서로 레벨마다 속한 군집 번호. 어느 군집에도 속하지 않으면 null.
+                items: {type: [string, 'null']}
+        excluded_patent_ids:
+          type: array
+          description: 지도에 넣지 못한 특허. P/S 벡터가 없거나, 같은 패밀리의 다른 특허가 대신 들어간 경우입니다.
+          items: {type: string}
+        spots:
+          type: array
+          minItems: 0
+          maxItems: 5
+          description: 가설 검수를 통과한 블루스팟 0~5개. 유망한 순서로 1번부터.
+          items: {$ref: '#/components/schemas/BlueSpot'}
+
+    BlueSpot:
+      type: object
+      required: [spot_index, x, y, density_zone, hypothesis_en, hypothesis_ko, keywords, cited_patent_ids, neighbor_patents]
+      properties:
+        spot_index: {type: integer, minimum: 1, maximum: 5, description: 유망한 순서(1번이 가장 유망)}
+        x: {type: number, minimum: 0, maximum: 100, description: 블루스팟 격자 칸 가운데의 가로 좌표}
+        y: {type: number, minimum: 0, maximum: 100, description: 블루스팟 격자 칸 가운데의 세로 좌표}
+        density_zone:
+          type: string
+          enum: [A, B, C, D, E]
+          description: 블루스팟 자리의 밀도 구간(밀도 상위 비율). A 0~1%, B 1~5%, C 5~10%, D 10~25%, E 25~50%. 밀도 하위 50%에서는 블루스팟을 찾지 않습니다.
+        hypothesis_en: {type: string, description: '가설 원문(영어 240~360단어). 근거 특허 번호를 대괄호로 묶어 인용합니다(예: [KR102456789B1]).'}
+        hypothesis_ko: {type: string, description: 가설 한국어 번역}
+        keywords:
+          type: array
+          minItems: 0
+          maxItems: 5
+          description: 가설 검수 때 함께 뽑은 핵심어(한국어). 가설 본문이나 인용 특허의 문제/해결 문장에 근거가 있는 것만 남깁니다.
+          items: {type: string}
+        cited_patent_ids:
+          type: array
+          description: 가설 본문이 인용한 특허 번호
+          items: {type: string}
+        neighbor_patents:
+          type: array
+          description: 가설이 근거로 쓴 특허의 메타(초록 포함, 청구항 제외). TELLER가 `POST /maps`로 받은 메타에서 채웁니다.
+          items:
+            allOf:
+            - $ref: '#/components/schemas/PatentMeta'
+            - type: object
+              required: [grounding_role]
+              properties:
+                grounding_role:
+                  type: string
+                  enum: [problem, solution, both]
+                  description: 가설에서 문제 쪽 근거로 썼는지, 해결 쪽 근거로 썼는지, 둘 다인지
+
+    ScopeStats:
+      type: object
+      required:
+      - patent_count
+      - by_year
+      - by_country
+      - by_ipc
+      - by_applicant
+      properties:
+        patent_count: {type: integer}
+        family_count: {type: [integer, 'null']}
+        by_year: {type: array, description: "최초 우선일 연도별. key는 연도를 문자열로 적습니다(예: '2020').", items: {$ref: '#/components/schemas/CountItem'}}
+        by_country: {type: array, items: {$ref: '#/components/schemas/CountItem'}}
+        by_ipc: {type: array, description: 'IPC별(상위 top_n)', items: {$ref: '#/components/schemas/CountItem'}}
+        by_applicant: {type: array, description: 출원인별(상위 top_n), items: {$ref: '#/components/schemas/CountItem'}}
+        by_legal_status: {type: array, items: {$ref: '#/components/schemas/CountItem'}}
+      description: 범위 집계(분석 화면용 건수). SCOUT이 DB에서 셉니다.
+
+    CountItem:
+      type: object
+      required: [key, count]
+      properties:
+        key: {type: string}
+        label: {type: [string, 'null'], description: 화면에 보일 이름(IPC 설명 등)}
+        count: {type: integer}
+
+    ChatTurn:
+      type: object
+      required: [role, text]
+      properties:
+        role: {type: string, enum: [user, assistant]}
+        text: {type: string}
+        at: {type: string, format: date-time}
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: string, enum: [invalid_request, unauthorized, not_found, not_ready, job_failed, internal_error, timeout]}
+        message: {type: string}
+
+    PeriodValue:
+      type: object
+      description: 기간(최초 우선일 연도). from·to 모두 그 해를 포함합니다(2020~2024면 2020년과 2024년도 들어감). 둘 중 하나는 비워도 됩니다.
+      properties:
+        from: {type: integer, examples: [2020]}
+        to: {type: integer, examples: [2024]}
+      minProperties: 1
+
+    CountryValue:
+      type: array
+      description: 국가 코드 목록
+      minItems: 1
+      items: {type: string, enum: [KR, US]}
+    TellerVectorsResponse:
+      type: object
+      required: [model, revision, dim, dtype, items, missing]
+      description: TELLER용 P/S 벡터. SCOUT 검색용 벡터와 다릅니다.
+      properties:
+        model: {type: string, const: Qwen/Qwen3-Embedding-8B}
+        revision: {type: string, const: 1d8ad4ca9b3dd8059ad90a75d4983776a23d44af}
+        dim: {type: integer, const: 4096}
+        dtype: {type: string, const: float32}
+        items:
+          type: array
+          items:
+            type: object
+            required: [patent_id, family_id, problem, solution, vector_b64]
+            properties:
+              patent_id: {type: string}
+              family_id: {type: string, description: 특허 패밀리 번호. TELLER가 패밀리당 한 건만 쓰는 데 씁니다.}
+              problem: {type: string, description: 벡터를 만든 문제 문장}
+              solution: {type: string, description: 벡터를 만든 해결 문장}
+              vector_b64: {type: string, contentEncoding: base64, description: 'float32 little-endian 4,096개(16,384바이트)를 base64로 적은 것'}
+        missing:
+          type: array
+          description: P/S 벡터가 없는 번호. 없으면 빈 배열.
+          items: {type: string}
