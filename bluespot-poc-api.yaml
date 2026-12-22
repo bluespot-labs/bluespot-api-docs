@@ -19,15 +19,15 @@ info:
     | 채팅용 GPU 서버(연구실) | 채팅 LLM을 돌리는 GPU. 백엔드가 이 서버에 직접 접속해 GPU만 씁니다. |
     | GPU 서버(연구실) | TELLER 계산 전부(지도, 군집, 블루스팟 찾기, 생성모델 학습, 가설 쓰기)와 TELLER가 쓰는 모델 |
     | AWS | SCOUT(LLM 포함), DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장 |
-    | AWS EC2 | 프론트·백엔드(한 EC2), DB3 사용자 세션·워크플로우(다른 EC2, 백엔드만 접속), TELLER 창구(요청을 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
+    | AWS EC2 | 프론트·백엔드(한 EC2), DB3 사용자 세션·워크플로우(다른 EC2, 백엔드만 접속), TELLER(백엔드의 요청과 SCOUT의 벡터를 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
 
     - 특허 DB(DB1·DB2)는 SCOUT만 직접 읽습니다.
     - DB2에는 벡터가 두 벌 있습니다. SCOUT 검색용 벡터는 SCOUT 안에서만 쓰고 이 문서에 나오지 않습니다. TELLER용 P/S 벡터는 특허마다 저장된 문제(problem)·해결(solution) 문장으로 만든 벡터로, `/patents:batch-vectors`로만 나가며 모델과 차원이 고정돼 있습니다(Qwen3-Embedding-8B, 4,096차원).
     - 엔진에 필요한 특허 메타는 백엔드가 요청에 담아 넘깁니다. TELLER는 벡터를, DRAFTER는 특허 전문을 SCOUT에서 직접 받고, JUDGE는 SCOUT을 부르지 않습니다.
     - 백엔드가 SCOUT과 각 엔진을 부르고, 사용자가 지금 어느 단계에 있는지 관리합니다.
     - 채팅 답은 백엔드가 연구실의 채팅용 GPU 서버에 직접 접속해 그 GPU로 채팅 LLM을 돌려 만들고, 대화는 백엔드가 DB3에 저장합니다. DB3에는 백엔드만 접속합니다.
-    - DRAFTER·JUDGE는 외부 LLM API를 쓰고, TELLER는 GPU 서버에서 계산합니다.
-    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, TELLER 창구(EC2) ↔ GPU 서버. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
+    - DRAFTER·JUDGE는 외부 LLM API를 쓰고, TELLER는 EC2에서 SCOUT의 벡터를 받아 GPU 서버로 넘기고 계산은 GPU 서버에서 합니다.
+    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, TELLER(EC2) ↔ GPU 서버.
 
     ## 흐름
     1. **검색·분석** (한 번에 진행)
@@ -252,7 +252,7 @@ paths:
       operationId: batchVectors
       summary: 'ID 목록 → TELLER용 P/S 벡터와 문제/해결 문장 (DB2)'
       description: |
-        GPU 서버의 TELLER가 지도·블루스팟을 만들 때 부릅니다. SCOUT 검색용 벡터가 아니라 TELLER용 P/S 벡터를 돌려줍니다.
+        TELLER(EC2)가 지도·블루스팟을 만들 때 부릅니다. SCOUT 검색용 벡터가 아니라 TELLER용 P/S 벡터를 돌려줍니다.
         - 벡터 규격(고정): `Qwen/Qwen3-Embedding-8B` revision `1d8ad4ca9b3dd8059ad90a75d4983776a23d44af`, 4,096차원, sentence-transformers, bf16, 최대 512토큰, 프롬프트 없음, float32 저장.
         - 임베딩한 텍스트: `problem` 앞뒤 공백을 정리하고 공백 하나 뒤에 `solution`을 이은 한 문단(라벨 없음). 초록이 아닙니다.
         - TELLER는 응답의 `model`, `revision`, `dim`이 위와 다르면 작업을 failed(`vector_spec_mismatch`)로 끝냅니다.
@@ -352,7 +352,7 @@ paths:
       summary: '백엔드 → TELLER: 지도 만들기 시작'
       description: |
         백엔드가 `POST /search`로 받은 범위 전체 메타를 `patents`에 담아 보냅니다.
-        TELLER(GPU 서버)는 그 특허 번호로 SCOUT에서 TELLER용 P/S 벡터를 받아 처리하고, 블루스팟의 근거 특허 메타는 받은 `patents`에서 채웁니다. 백엔드는 `map_id`로 진행 상황을 묻다가 끝나면 결과를 읽습니다.
+        TELLER(EC2)는 그 특허 번호로 SCOUT에서 TELLER용 P/S 벡터와 문제/해결 문장을 받아 GPU 서버로 넘겨 계산하고, 블루스팟의 근거 특허 메타는 받은 `patents`에서 채웁니다. 백엔드는 `map_id`로 진행 상황을 묻다가 끝나면 결과를 읽습니다.
         같은 특허 패밀리가 여러 건 있으면 TELLER가 패밀리당 한 건만 씁니다.
         같은 `scope_id`와 `resolution`으로 이미 done인 결과가 있으면 새로 계산하지 않고 200으로 그 `map_id`를 돌려줍니다(범위는 바뀌지 않고 TELLER는 시드를 고정하므로 결과가 같습니다). 새로 시작하면 202입니다.
       x-caller: [backend]
