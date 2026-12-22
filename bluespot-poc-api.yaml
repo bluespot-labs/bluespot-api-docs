@@ -10,23 +10,24 @@ info:
     **어디를 보면 되나요**
     - SCOUT 담당: 태그 1, 2, 3 (SCOUT이 받는 요청)
     - TELLER 담당: 태그 3(SCOUT에서 벡터 받기), 태그 4
-    - DRAFTER·JUDGE 담당: 태그 5
+    - DRAFTER 담당: 태그 3(SCOUT에서 특허 전문 받기), 태그 5
+    - JUDGE 담당: 태그 5
 
     ## 구성
     | 위치 | 구성 요소 |
     |---|---|
-    | 채팅 LLM 서버(연구실) | 채팅 LLM(GPU). 백엔드가 API로 부릅니다. |
+    | 채팅용 GPU 서버(연구실) | 채팅 LLM을 돌리는 GPU. 백엔드가 이 서버에 직접 접속해 GPU만 씁니다. |
     | GPU 서버(연구실) | TELLER 계산 전부(지도, 군집, 블루스팟 찾기, 생성모델 학습, 가설 쓰기)와 TELLER가 쓰는 모델 |
     | AWS | SCOUT(LLM 포함), DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장 |
-    | AWS EC2 | 프론트·백엔드와 DB3 사용자 세션·워크플로우(같은 EC2), TELLER 창구(요청을 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
+    | AWS EC2 | 프론트·백엔드(한 EC2), DB3 사용자 세션·워크플로우(다른 EC2, 백엔드만 접속), TELLER 창구(요청을 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
 
     - 특허 DB(DB1·DB2)는 SCOUT만 직접 읽습니다.
     - DB2에는 벡터가 두 벌 있습니다. SCOUT 검색용 벡터는 SCOUT 안에서만 쓰고 이 문서에 나오지 않습니다. TELLER용 P/S 벡터는 특허마다 저장된 문제(problem)·해결(solution) 문장으로 만든 벡터로, `/patents:batch-vectors`로만 나가며 모델과 차원이 고정돼 있습니다(Qwen3-Embedding-8B, 4,096차원).
-    - 엔진에 필요한 특허 메타는 백엔드가 요청에 담아 넘깁니다. TELLER만 벡터를 SCOUT에서 직접 받고, DRAFTER·JUDGE는 SCOUT을 부르지 않습니다.
+    - 엔진에 필요한 특허 메타는 백엔드가 요청에 담아 넘깁니다. TELLER는 벡터를, DRAFTER는 특허 전문을 SCOUT에서 직접 받고, JUDGE는 SCOUT을 부르지 않습니다.
     - 백엔드가 SCOUT과 각 엔진을 부르고, 사용자가 지금 어느 단계에 있는지 관리합니다.
-    - 채팅 답은 백엔드가 연구실 채팅 LLM 서버를 API로 불러 만들고, 대화는 같은 EC2의 DB3에 저장합니다.
+    - 채팅 답은 백엔드가 연구실의 채팅용 GPU 서버에 직접 접속해 그 GPU로 채팅 LLM을 돌려 만들고, 대화는 백엔드가 DB3에 저장합니다. DB3에는 백엔드만 접속합니다.
     - DRAFTER·JUDGE는 외부 LLM API를 쓰고, TELLER는 GPU 서버에서 계산합니다.
-    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅 LLM, TELLER 창구(EC2) ↔ GPU 서버. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
+    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, TELLER 창구(EC2) ↔ GPU 서버. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
 
     ## 흐름
     1. **검색·분석** (한 번에 진행)
@@ -44,8 +45,9 @@ info:
        2.5 이 단계에서는 채팅을 하지 않습니다.
     3. **계획서 (DRAFTER)**
        3.1 사용자가 블루스팟 하나를 고르면 백엔드 → DRAFTER `POST /drafts` → `draft_id`
-       3.2 DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)만으로 계획서를 씁니다.
-       3.3 백엔드가 `/drafts/{draft_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
+       3.2 DRAFTER → SCOUT `POST /patents:batch-fulltexts` (블루스팟에 담긴 근거 특허의 번호) → 특허별 전문
+       3.3 DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 3.2에서 받은 전문으로 계획서를 씁니다.
+       3.4 백엔드가 `/drafts/{draft_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
     4. **검증 (JUDGE)**
        4.1 백엔드 → JUDGE `POST /judgements` (계획서 + 그 계획서를 쓴 블루스팟) → `judgement_id`
        4.2 JUDGE는 넘겨받은 계획서와 블루스팟만으로 평가합니다.
@@ -79,8 +81,8 @@ tags:
   description: 조건과 질문을 받아 범위를 만들고, 범위 전체 특허 메타와 집계를 한 번에 돌려줍니다.
 - name: 2. 백엔드 → SCOUT · 범위 읽기
   description: 범위의 조건과 특허 한 건을 읽고, 범위를 지웁니다.
-- name: 3. TELLER → SCOUT · 벡터 조회
-  description: TELLER가 특허 번호로 TELLER용 P/S 벡터(Qwen3-Embedding-8B, 4,096차원)와 문제/해결 문장을 받습니다. SCOUT 검색용 벡터와는 다른 벡터입니다.
+- name: 3. TELLER·DRAFTER → SCOUT · 벡터·전문 조회
+  description: TELLER가 특허 번호로 TELLER용 P/S 벡터(Qwen3-Embedding-8B, 4,096차원)와 문제/해결 문장을 받습니다. SCOUT 검색용 벡터와는 다른 벡터입니다. DRAFTER는 특허 번호로 특허 전문을 받습니다.
 - name: 4. 백엔드 → TELLER
   description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. TELLER 서버로 보냅니다.
 - name: 5. 백엔드 → DRAFTER·JUDGE
@@ -246,7 +248,7 @@ paths:
 
   /patents:batch-vectors:
     post:
-      tags: [3. TELLER → SCOUT · 벡터 조회]
+      tags: [3. TELLER·DRAFTER → SCOUT · 벡터·전문 조회]
       operationId: batchVectors
       summary: 'ID 목록 → TELLER용 P/S 벡터와 문제/해결 문장 (DB2)'
       description: |
@@ -291,6 +293,45 @@ paths:
                   problem: Edge devices exchange full models during distributed training, which uses too much bandwidth.
                   solution: Each device sends only a partition of the model and aggregates partitions from its peers.
                   vector_b64: 'AACAPgAAAL8AAIA+...'
+                missing:
+                - KR100000000B1
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
+  /patents:batch-fulltexts:
+    post:
+      tags: [3. TELLER·DRAFTER → SCOUT · 벡터·전문 조회]
+      operationId: batchFulltexts
+      summary: 'ID 목록 → 특허 전문 (DB2)'
+      description: |
+        DRAFTER가 계획서를 쓸 때 부릅니다. `POST /drafts`로 받은 블루스팟의 근거 특허(`neighbor_patents`) 번호를 보내면 특허별 전문을 돌려줍니다.
+        - 한 번에 1,000개까지 받습니다. 전문이 없는 번호는 `missing`에 담습니다.
+      x-caller: [drafter]
+      parameters:
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchRequest'}
+            example:
+              patent_ids:
+              - KR102456789B1
+              - US11823456B2
+              - KR100000000B1
+      responses:
+        '200':
+          description: 특허별 전문 (예시의 full_text는 앞부분만 적음)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PatentFulltextsResponse'}
+              example:
+                items:
+                - patent_id: KR102456789B1
+                  full_text: 저전력 NPU를 위한 연산 스케줄링 방법...
+                - patent_id: US11823456B2
+                  full_text: Distributed learning system for edge devices...
                 missing:
                 - KR100000000B1
         '400': {$ref: '#/components/responses/Error'}
@@ -532,7 +573,7 @@ paths:
       summary: '백엔드 → DRAFTER: 블루스팟 하나로 계획서 쓰기 시작'
       description: |
         사용자가 고른 블루스팟 하나(TELLER 출력 그대로)를 넘깁니다.
-        DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)만으로 외부 LLM API를 써서 계획서를 씁니다.
+        DRAFTER는 블루스팟에 담긴 근거 특허(`neighbor_patents`)의 번호로 SCOUT에서 특허 전문을 받고(`POST /patents:batch-fulltexts`), 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 전문으로 외부 LLM API를 써서 계획서를 씁니다.
         LLM이 길게 쓰는 일이라 TELLER처럼 번호를 바로 받고, `/status`를 묻다가 끝나면 `/result`를 읽습니다.
       x-caller: [backend]
       requestBody:
@@ -1152,4 +1193,21 @@ components:
         missing:
           type: array
           description: P/S 벡터가 없는 번호. 없으면 빈 배열.
+          items: {type: string}
+    PatentFulltextsResponse:
+      type: object
+      required: [items, missing]
+      description: 특허별 전문.
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [patent_id, full_text]
+            properties:
+              patent_id: {type: string}
+              full_text: {type: string, description: 특허 전문 텍스트}
+        missing:
+          type: array
+          description: 전문이 없는 번호. 없으면 빈 배열.
           items: {type: string}
