@@ -48,8 +48,11 @@ info:
        3.2 DRAFTER → SCOUT `POST /patents:batch-fulltexts` (블루스팟에 담긴 근거 특허의 번호) → 특허별 전문
        3.3 DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 3.2에서 받은 전문으로 계획서를 씁니다.
        3.4 백엔드가 `/drafts/{draft_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
+       3.5 사용자가 계획서를 읽고 수정을 요청합니다. 채팅에 전체 요청을 쓰거나, 계획서에서 글을 드래그해 코멘트를 달고 모아서 한 번에 보냅니다. 이 단계의 채팅은 모두 수정 요청입니다.
+       3.6 백엔드 → DRAFTER `POST /drafts/{draft_id}/revisions` (전체 요청 문장, 코멘트 목록) → 고친 계획서의 새 `draft_id`. 진행 상황과 결과는 3.4와 같은 방법으로 받습니다.
+       3.7 사용자가 만족할 때까지 3.5~3.6을 되풀이합니다. 이전 계획서는 그 `draft_id`로 계속 읽을 수 있습니다.
     4. **검증 (JUDGE)**
-       4.1 백엔드 → JUDGE `POST /judgements` (계획서 + 그 계획서를 쓴 블루스팟) → `judgement_id`
+       4.1 계획서 수정이 끝나면 백엔드 → JUDGE `POST /judgements` (마지막 계획서 + 그 계획서를 쓴 블루스팟) → `judgement_id`
        4.2 JUDGE는 넘겨받은 계획서와 블루스팟만으로 평가합니다.
        4.3 백엔드가 `/judgements/{judgement_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
 
@@ -86,7 +89,7 @@ tags:
 - name: 4. 백엔드 → TELLER
   description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. TELLER 서버로 보냅니다.
 - name: 5. 백엔드 → DRAFTER·JUDGE
-  description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. 각 DRAFTER·JUDGE 서버로 보냅니다.
+  description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. 계획서는 JUDGE로 넘기기 전에 여러 번 수정할 수 있습니다. 각 DRAFTER·JUDGE 서버로 보냅니다.
 
 security:
 - ApiKey: []
@@ -682,6 +685,45 @@ paths:
         '409': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
 
+  /drafts/{draft_id}/revisions:
+    servers:
+    - url: '{drafter_url}/v1'
+      description: DRAFTER 주소(AWS EC2)
+      variables:
+        drafter_url:
+          default: https://drafter.example.invalid
+          description: DRAFTER 서버 주소
+    post:
+      tags: [5. 백엔드 → DRAFTER·JUDGE]
+      operationId: drafterRevise
+      summary: '백엔드 → DRAFTER: 계획서 수정 요청'
+      description: |
+        다 쓴 계획서(`draft_id`)를 사용자의 요청대로 고칩니다. JUDGE로 넘기기 전에 몇 번이든 부를 수 있습니다.
+        - `message`는 채팅에 쓴 전체 수정 요청이고, `comments`는 계획서에서 드래그한 글마다 단 코멘트를 모은 목록입니다. 둘 중 하나는 있어야 하며, 둘 다 없으면 400입니다.
+        - 코멘트를 단 곳은 드래그한 글만 고칩니다. `comments`만 보내면 코멘트를 단 곳 밖의 글은 그대로 둡니다.
+        - 고친 계획서는 새 `draft_id`로 나옵니다. 처음 쓸 때처럼 그 번호로 `/status`를 묻다가 끝나면 `/result`를 읽고, 도중에 `/cancel`로 취소할 수 있습니다.
+        - 앞 계획서는 바뀌지 않고 원래 `draft_id`로 계속 읽을 수 있습니다. 다시 고칠 때는 고치려는 계획서의 `draft_id`로 부릅니다.
+        - 고치려는 계획서가 아직 끝나지 않았으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`입니다.
+      x-caller: [backend]
+      parameters:
+      - {name: draft_id, in: path, required: true, description: 고치려는 계획서 번호, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DraftRevisionRequest'}
+      responses:
+        '202':
+          description: 시작함. draft_id는 고친 계획서의 새 번호입니다.
+          content:
+            application/json:
+              schema: {type: object, required: [draft_id], properties: {draft_id: {type: string, examples: [d_402]}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+
   /judgements:
     servers:
     - url: '{judge_url}/v1'
@@ -695,7 +737,7 @@ paths:
       operationId: judgeStart
       summary: '백엔드 → JUDGE: 계획서 검증 시작'
       description: |
-        DRAFTER 출력(`DraftResult`)과 그 계획서를 쓴 블루스팟(`spot`, DRAFTER에 넘긴 것과 같음)을 넘깁니다.
+        사용자가 수정을 마친 마지막 계획서(`DraftResult`)와 그 계획서를 쓴 블루스팟(`spot`, DRAFTER에 넘긴 것과 같음)을 넘깁니다.
         JUDGE는 넘겨받은 계획서와 블루스팟만으로 외부 LLM API를 써서 평가합니다. 진행 방식은 DRAFTER와 같습니다.
       x-caller: [backend]
       requestBody:
@@ -1000,11 +1042,38 @@ components:
       required:
       - draft_id
       - content
-      description: DRAFTER가 쓴 계획서.
+      description: DRAFTER가 쓰거나 고친 계획서.
       properties:
         draft_id: {type: string}
         spot_index: {type: integer, description: 계획서를 쓴 블루스팟 번호}
         content: {type: object, description: 계획서 내용}
+
+    DraftRevisionRequest:
+      type: object
+      required: [user_id, session_id]
+      description: 계획서 수정 요청. message와 comments 중 하나는 있어야 합니다.
+      anyOf:
+      - required: [message]
+      - required: [comments]
+      properties:
+        user_id: {type: string}
+        session_id: {$ref: '#/components/schemas/SessionId'}
+        message: {type: string, minLength: 1, description: 채팅에 쓴 전체 수정 요청 그대로}
+        comments:
+          type: array
+          minItems: 1
+          description: 드래그한 글마다 단 코멘트 목록
+          items: {$ref: '#/components/schemas/DraftComment'}
+
+    DraftComment:
+      type: object
+      required: [selected_text, text_before, text_after, comment]
+      description: 계획서에서 드래그한 글 하나와 거기에 단 코멘트.
+      properties:
+        selected_text: {type: string, minLength: 1, description: 드래그한 글 그대로. 고치는 단위입니다.}
+        text_before: {type: string, description: 드래그한 글 바로 앞의 글 조금. 같은 글이 여러 번 나올 때 어느 것인지 구분하는 데 씁니다. 계획서의 맨 앞이면 빈 문자열.}
+        text_after: {type: string, description: 드래그한 글 바로 뒤의 글 조금. 쓰임은 text_before와 같습니다. 계획서의 맨 끝이면 빈 문자열.}
+        comment: {type: string, minLength: 1, description: 사용자가 단 코멘트 그대로}
 
     JudgeResult:
       type: object
