@@ -11,23 +11,24 @@ info:
     - SCOUT 담당: 태그 1, 2, 3 (SCOUT이 받는 요청)
     - TELLER 담당: 태그 3(SCOUT에서 벡터 받기), 태그 4
     - DRAFTER 담당: 태그 3(SCOUT에서 특허 전문 받기), 태그 5
-    - JUDGE 담당: 태그 5
+    - JUDGE 담당: 태그 3(SCOUT에서 근거 특허·논문 찾기), 태그 5
 
     ## 구성
     | 위치 | 구성 요소 |
     |---|---|
     | 채팅용 GPU 서버(연구실) | 채팅 LLM을 돌리는 GPU. 백엔드가 이 서버에 직접 접속해 GPU만 씁니다. |
     | GPU 서버(연구실) | TELLER 계산 전부(지도, 군집, 블루스팟 찾기, 생성모델 학습, 가설 쓰기)와 TELLER가 쓰는 모델 |
-    | AWS | SCOUT(LLM 포함), DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장 |
+    | 외부 LLM API(OpenAI) | JUDGE가 쓰는 GPT-6 Luna(`gpt-6-luna`). JUDGE 서버가 직접 부르며, API 키는 JUDGE 서버의 환경 변수에만 둡니다. |
+    | AWS | SCOUT(LLM 포함), DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장, 논문 DB |
     | AWS EC2 | 프론트·백엔드(한 EC2), DB3 사용자 세션·워크플로우(다른 EC2, 백엔드만 접속), TELLER 창구(요청을 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
 
-    - 특허 DB(DB1·DB2)는 SCOUT만 직접 읽습니다.
+    - 특허 DB(DB1·DB2)와 논문 DB는 SCOUT만 직접 읽습니다.
     - DB2에는 벡터가 두 벌 있습니다. SCOUT 검색용 벡터는 SCOUT 안에서만 쓰고 이 문서에 나오지 않습니다. TELLER용 P/S 벡터는 특허마다 저장된 문제(problem)·해결(solution) 문장으로 만든 벡터로, `/patents:batch-vectors`로만 나가며 모델과 차원이 고정돼 있습니다(Qwen3-Embedding-8B, 4,096차원).
-    - 엔진에 필요한 특허 메타는 백엔드가 요청에 담아 넘깁니다. TELLER는 벡터를, DRAFTER는 특허 전문을 SCOUT에서 직접 받고, JUDGE는 SCOUT을 부르지 않습니다.
+    - 엔진에 필요한 특허 메타는 백엔드가 요청에 담아 넘깁니다. TELLER는 벡터를, DRAFTER는 특허 전문을 SCOUT에서 직접 받습니다. JUDGE는 계획서와 견줄 근거 특허와 논문을 SCOUT을 통해 직접 검색합니다.
     - 백엔드가 SCOUT과 각 엔진을 부르고, 사용자가 지금 어느 단계에 있는지 관리합니다.
     - 채팅 답은 백엔드가 연구실의 채팅용 GPU 서버에 직접 접속해 그 GPU로 채팅 LLM을 돌려 만들고, 대화는 백엔드가 DB3에 저장합니다. DB3에는 백엔드만 접속합니다.
-    - DRAFTER·JUDGE는 외부 LLM API를 쓰고, TELLER는 GPU 서버에서 계산합니다.
-    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, TELLER 창구(EC2) ↔ GPU 서버. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
+    - DRAFTER는 외부 LLM API를 쓰고, TELLER는 GPU 서버에서 계산하며, JUDGE는 외부 LLM API(OpenAI GPT-6 Luna)를 씁니다. 평가할 계획서 본문과 SCOUT에서 찾은 근거 내용은 OpenAI API로 전송됩니다.
+    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, TELLER 창구(EC2) ↔ GPU 서버, JUDGE(EC2) ↔ OpenAI API. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
 
     ## 흐름
     1. **검색·분석** (한 번에 진행)
@@ -46,15 +47,16 @@ info:
     3. **계획서 (DRAFTER)**
        3.1 사용자가 블루스팟 하나를 고르면 백엔드 → DRAFTER `POST /drafts` → `draft_id`
        3.2 DRAFTER → SCOUT `POST /patents:batch-fulltexts` (블루스팟에 담긴 근거 특허의 번호) → 특허별 전문
-       3.3 DRAFTER는 넘겨받은 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 3.2에서 받은 전문으로 계획서를 씁니다.
-       3.4 백엔드가 `/drafts/{draft_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
+       3.3 DRAFTER는 넘겨받은 블루스팟(제목, 가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 3.2에서 받은 전문으로 계획서를 씁니다.
+       3.4 백엔드가 `/drafts/{draft_id}/status`를 묻고, 끝나면 `/result`에서 마크다운으로 쓴 계획서 본문을 읽어 화면에 보여 줍니다. 도중에 취소할 수 있습니다.
        3.5 사용자가 계획서를 읽고 수정을 요청합니다. 채팅에 전체 요청을 쓰거나, 계획서에서 글을 드래그해 코멘트를 달고 모아서 한 번에 보냅니다. 이 단계의 채팅은 모두 수정 요청입니다.
-       3.6 백엔드 → DRAFTER `POST /drafts/{draft_id}/revisions` (전체 요청 문장, 코멘트 목록) → 고친 계획서의 새 `draft_id`. 진행 상황과 결과는 3.4와 같은 방법으로 받습니다.
+       3.6 백엔드가 드래그한 글의 위치를 계획서 원문에서 찾습니다. 백엔드 → DRAFTER `POST /drafts/{draft_id}/revisions` (전체 요청 문장, 위치를 담은 코멘트 목록) → 고친 계획서의 새 `draft_id`. 진행 상황과 결과는 3.4와 같은 방법으로 받습니다.
        3.7 사용자가 만족할 때까지 3.5~3.6을 되풀이합니다. 이전 계획서는 그 `draft_id`로 계속 읽을 수 있습니다.
     4. **검증 (JUDGE)**
-       4.1 계획서 수정이 끝나면 백엔드 → JUDGE `POST /judgements` (마지막 계획서 + 그 계획서를 쓴 블루스팟) → `judgement_id`
-       4.2 JUDGE는 넘겨받은 계획서와 블루스팟만으로 평가합니다.
-       4.3 백엔드가 `/judgements/{judgement_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
+       4.1 계획서 수정이 끝나면 백엔드 → JUDGE `POST /judgements` (마지막 계획서) → `judgement_id`
+       4.2 JUDGE는 계획서에서 자연어 질의를 만들어 SCOUT `POST /evidence:search`로 근거 특허와 논문을 찾습니다. 검색 대상은 사용자가 고른 범위가 아니라 특허 DB와 논문 DB 전체입니다.
+       4.3 JUDGE는 계획서와 찾은 특허·논문으로 실현 가능성과 독창성을 평가해 기준별 점수, 최종 점수, 피드백을 만듭니다.
+       4.4 백엔드가 `/judgements/{judgement_id}/status`를 묻고, 끝나면 `/result`를 읽습니다. 도중에 취소할 수 있습니다.
 
     ## 공통 규칙
     - `session_id`: 사용자가 시작한 세션 하나(검색·분석부터 검증까지)의 번호. 백엔드가 UUID로 만들어 모든 호출에 보냅니다. 본문에 칸이 없는 호출은 `X-Session-Id` 헤더로 보냅니다. 받는 쪽은 로그에 남깁니다.
@@ -84,8 +86,8 @@ tags:
   description: 조건과 질문을 받아 범위를 만들고, 범위 전체 특허 메타와 집계를 한 번에 돌려줍니다.
 - name: 2. 백엔드 → SCOUT · 범위 읽기
   description: 범위의 조건과 특허 한 건을 읽고, 범위를 지웁니다.
-- name: 3. TELLER·DRAFTER → SCOUT · 벡터·전문 조회
-  description: TELLER가 특허 번호로 TELLER용 P/S 벡터(Qwen3-Embedding-8B, 4,096차원)와 문제/해결 문장을 받습니다. SCOUT 검색용 벡터와는 다른 벡터입니다. DRAFTER는 특허 번호로 특허 전문을 받습니다.
+- name: 3. TELLER·DRAFTER·JUDGE → SCOUT · 벡터·전문 조회·근거 검색
+  description: TELLER가 특허 번호로 TELLER용 P/S 벡터(Qwen3-Embedding-8B, 4,096차원)와 문제/해결 문장을 받습니다. SCOUT 검색용 벡터와는 다른 벡터입니다. DRAFTER는 특허 번호로 특허 전문을 받습니다. JUDGE는 자연어 질의로 근거 특허와 논문을 찾습니다.
 - name: 4. 백엔드 → TELLER
   description: 시작 → 진행 상황(2초마다) → 결과, 도중 취소. TELLER 서버로 보냅니다.
 - name: 5. 백엔드 → DRAFTER·JUDGE
@@ -251,7 +253,7 @@ paths:
 
   /patents:batch-vectors:
     post:
-      tags: [3. TELLER·DRAFTER → SCOUT · 벡터·전문 조회]
+      tags: [3. TELLER·DRAFTER·JUDGE → SCOUT · 벡터·전문 조회·근거 검색]
       operationId: batchVectors
       summary: 'ID 목록 → TELLER용 P/S 벡터와 문제/해결 문장 (DB2)'
       description: |
@@ -304,7 +306,7 @@ paths:
 
   /patents:batch-fulltexts:
     post:
-      tags: [3. TELLER·DRAFTER → SCOUT · 벡터·전문 조회]
+      tags: [3. TELLER·DRAFTER·JUDGE → SCOUT · 벡터·전문 조회·근거 검색]
       operationId: batchFulltexts
       summary: 'ID 목록 → 특허 전문 (DB2)'
       description: |
@@ -340,6 +342,70 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+
+  /evidence:search:
+    post:
+      tags: [3. TELLER·DRAFTER·JUDGE → SCOUT · 벡터·전문 조회·근거 검색]
+      operationId: searchEvidence
+      summary: '자연어 질의 → 근거 특허·논문 목록 (DB 전체)'
+      description: |
+        JUDGE가 계획서를 평가할 때 부릅니다. `/search`와 달리 범위를 만들지 않고, 조건과 채팅 로그 없이 자연어 질의만 받습니다.
+        - 질의 분석, 단어 검색, 의미 검색, 순위 매기기는 SCOUT의 기존 검색 로직을 그대로 씁니다. JUDGE는 질의를 보내고 결과만 받습니다.
+        - 질의는 JUDGE의 에이전트가 계획서를 읽고 직접 씁니다. 채팅 로그는 쓰지 않습니다.
+        - 질의 형식: "[대상·상황]에서 [방법]으로 [문제 해결·효과]하는 기술". 한 질의에는 기술 하나만 담습니다.
+        - 연도, 국가, 회사 이름은 질의에 넣지 않습니다. SCOUT이 검색 조건으로 받아들여 결과를 좁힐 수 있기 때문입니다.
+        - 특허 DB와 논문 DB 전체에서 찾아 특허는 `patents`, 논문은 `papers`에 각각 관련도 높은 순으로 돌려줍니다. 같은 특허 패밀리는 한 건만 담습니다.
+        - `types`로 특허나 논문 한쪽만 찾을 수 있습니다. 찾지 않은 쪽은 빈 배열입니다.
+        - `limit`은 특허와 논문 각각에 적용합니다.
+        - `abstract`는 자르지 않은 초록 전체입니다. 초록이 없으면 null입니다. 청구항과 논문 본문은 담지 않습니다.
+        - 계획서 하나를 평가하는 동안 최대 40번쯤 부릅니다. 한 번에 종류마다 3~5건을 받습니다.
+        - 결과가 없으면 200과 빈 배열을 돌려줍니다. 검색 자체가 실패하면 500이나 504로 알립니다. JUDGE는 두 경우를 다르게 처리합니다.
+      x-caller: [judge]
+      parameters:
+      - {$ref: '#/components/parameters/SessionIdHeader'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EvidenceSearchRequest'}
+            examples:
+              both:
+                summary: 특허와 논문을 함께 검색
+                value:
+                  query: NPU에서 연산 순서를 다시 배치해 메모리 접근과 전력 소모를 줄이는 기술
+                  types: [patent, paper]
+                  limit: 5
+              patent_only:
+                summary: 특허만 검색
+                value:
+                  query: 엣지 기기들이 모델 일부만 주고받아 통신량을 줄이는 분산 학습 기술
+                  types: [patent]
+                  limit: 3
+      responses:
+        '200':
+          description: 근거 특허와 논문 목록 (예시의 논문은 가상의 값)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceSearchResponse'}
+              example:
+                patents:
+                - patent_id: KR102456789B1
+                  title: 저전력 NPU를 위한 연산 스케줄링 방법
+                  year: 2021
+                  abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법...
+                  relevance: 0.82
+                papers:
+                - paper_id: p_10021
+                  title: Example paper on memory-aware operation scheduling
+                  year: 2023
+                  abstract: We study operation scheduling that reduces memory access...
+                  venue: Example Conference
+                  doi: null
+                  relevance: 0.79
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '504': {$ref: '#/components/responses/Error'}
 
   /maps:
     servers:
@@ -499,7 +565,7 @@ paths:
       operationId: tellerGetResult
       summary: '백엔드 ← TELLER: 지도 결과'
       description: |
-        결과는 특허 좌표·밀도·군집 소속, 군집 레벨과 이름, 블루스팟 0~5개입니다. 블루스팟마다 가설(영어 원문과 한국어 번역), 키워드, 인용 특허 번호, 근거 특허 메타가 있습니다.
+        결과는 특허 좌표·밀도·군집 소속, 군집 레벨과 이름, 블루스팟 0~5개입니다. 블루스팟마다 제목(한국어, 공백 포함 20자 이내), 가설(영어 원문과 한국어 번역), 키워드(3개), 인용 특허 번호, 근거 특허 메타가 있습니다.
         **좌표는 가로·세로 0~100**이고(특허와 블루스팟이 같은 기준), **블루스팟은 유망한 순서로 1번부터** 옵니다.
         블루스팟은 가설 검수를 통과한 것만 옵니다. 5개보다 적거나 0개여도 정상입니다.
         P/S 벡터가 없거나 같은 패밀리의 다른 특허가 대신 들어가 지도에 넣지 못한 특허는 `excluded_patent_ids`에 옵니다. 그래서 지도의 점 수는 범위의 특허 수보다 적을 수 있습니다.
@@ -540,6 +606,7 @@ paths:
                   x: 33.0
                   y: 61.5
                   density_zone: C
+                  title_ko: 저전력 NPU용 희소 연산 스케줄링
                   hypothesis_en: We propose a scheduling method for low-power NPUs that skips sparse operations at run time [KR102456789B1] ...
                   hypothesis_ko: 저전력 NPU에서 희소 연산을 실행 중에 건너뛰는 스케줄링 방법을 제안한다 [KR102456789B1] ...
                   keywords: [희소 연산, NPU 스케줄링, 동적 프루닝]
@@ -551,6 +618,7 @@ paths:
                   x: 58.2
                   y: 24.0
                   density_zone: D
+                  title_ko: 연합학습용 모델 분할 전송
                   hypothesis_en: We propose a partitioned model transfer scheme that reduces communication in on-device federated learning [US11823456B2] ...
                   hypothesis_ko: 온디바이스 연합학습의 통신량을 줄이는 모델 분할 전송 방식을 제안한다 [US11823456B2] ...
                   keywords: [연합학습, 모델 분할, 통신 압축]
@@ -576,7 +644,7 @@ paths:
       summary: '백엔드 → DRAFTER: 블루스팟 하나로 계획서 쓰기 시작'
       description: |
         사용자가 고른 블루스팟 하나(TELLER 출력 그대로)를 넘깁니다.
-        DRAFTER는 블루스팟에 담긴 근거 특허(`neighbor_patents`)의 번호로 SCOUT에서 특허 전문을 받고(`POST /patents:batch-fulltexts`), 블루스팟(가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 전문으로 외부 LLM API를 써서 계획서를 씁니다.
+        DRAFTER는 블루스팟에 담긴 근거 특허(`neighbor_patents`)의 번호로 SCOUT에서 특허 전문을 받고(`POST /patents:batch-fulltexts`), 블루스팟(제목, 가설 영어 원문·한국어 번역, 키워드, 인용 특허 번호, 근거 특허 메타)과 전문으로 외부 LLM API를 써서 계획서를 씁니다.
         LLM이 길게 쓰는 일이라 TELLER처럼 번호를 바로 받고, `/status`를 묻다가 끝나면 `/result`를 읽습니다.
       x-caller: [backend]
       requestBody:
@@ -669,7 +737,10 @@ paths:
       tags: [5. 백엔드 → DRAFTER·JUDGE]
       operationId: drafterGetResult
       summary: '백엔드 ← DRAFTER: 계획서'
-      description: '아직 끝나지 않았으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`.'
+      description: |
+        계획서 전체 본문을 파일이 아니라 `content.markdown`에 마크다운 글로 담아 돌려줍니다. 처음 쓴 계획서와 고친 계획서의 모양이 같습니다.
+        백엔드는 이 글을 화면에 보여 주고, JUDGE로 넘길 때도 바꾸지 않고 그대로 보냅니다.
+        아직 끝나지 않았으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`입니다.
       x-caller: [backend]
       parameters:
       - {name: draft_id, in: path, required: true, schema: {type: string}}
@@ -701,6 +772,9 @@ paths:
         다 쓴 계획서(`draft_id`)를 사용자의 요청대로 고칩니다. JUDGE로 넘기기 전에 몇 번이든 부를 수 있습니다.
         - `message`는 채팅에 쓴 전체 수정 요청이고, `comments`는 계획서에서 드래그한 글마다 단 코멘트를 모은 목록입니다. 둘 중 하나는 있어야 하며, 둘 다 없으면 400입니다.
         - 코멘트를 단 곳은 드래그한 글만 고칩니다. `comments`만 보내면 코멘트를 단 곳 밖의 글은 그대로 둡니다.
+        - 고칠 위치는 백엔드가 찾습니다. 화면에서 드래그한 글이 `content.markdown` 원문의 어디인지 찾아 시작·끝 위치(`start`, `end`)와 그 자리의 원문(`selected_text`)을 보냅니다. DRAFTER는 그 위치를 그대로 씁니다.
+        - `start`~`end` 자리의 원문이 `selected_text`와 다르면 400 `invalid_request`입니다.
+        - 고친 결과도 고친 부분만이 아니라 계획서 전체 본문을 마크다운으로 돌려줍니다.
         - 고친 계획서는 새 `draft_id`로 나옵니다. 처음 쓸 때처럼 그 번호로 `/status`를 묻다가 끝나면 `/result`를 읽고, 도중에 `/cancel`로 취소할 수 있습니다.
         - 앞 계획서는 바뀌지 않고 원래 `draft_id`로 계속 읽을 수 있습니다. 다시 고칠 때는 고치려는 계획서의 `draft_id`로 부릅니다.
         - 고치려는 계획서가 아직 끝나지 않았으면 409 `not_ready`, failed·cancelled로 끝났으면 409 `job_failed`입니다.
@@ -737,8 +811,9 @@ paths:
       operationId: judgeStart
       summary: '백엔드 → JUDGE: 계획서 검증 시작'
       description: |
-        사용자가 수정을 마친 마지막 계획서(`DraftResult`)와 그 계획서를 쓴 블루스팟(`spot`, DRAFTER에 넘긴 것과 같음)을 넘깁니다.
-        JUDGE는 넘겨받은 계획서와 블루스팟만으로 외부 LLM API를 써서 평가합니다. 진행 방식은 DRAFTER와 같습니다.
+        사용자가 수정을 마친 마지막 계획서(`DraftResult`)를 그대로 넘깁니다. 블루스팟은 넘기지 않습니다.
+        JUDGE는 계획서 본문(`draft.content.markdown`)을 읽고, SCOUT에서 근거 특허와 논문을 찾아(`POST /evidence:search`) 외부 LLM API(OpenAI GPT-6 Luna)로 평가합니다. 진행 방식은 DRAFTER와 같습니다.
+        계획서 본문이 비어 있으면 400 `invalid_request`입니다.
       x-caller: [backend]
       requestBody:
         required: true
@@ -750,12 +825,18 @@ paths:
               - user_id
               - session_id
               - draft
-              - spot
               properties:
                 user_id: {type: string}
                 session_id: {$ref: '#/components/schemas/SessionId'}
                 draft: {$ref: '#/components/schemas/DraftResult'}
-                spot: {$ref: '#/components/schemas/BlueSpot'}
+            example:
+              user_id: u_001
+              session_id: 7d0c2a4e-5b1f-4c9e-9a3d-2f6b8e1c0a77
+              draft:
+                draft_id: d_402
+                spot_index: 1
+                content:
+                  markdown: "# 연구 계획서\n\n## 연구 목표\n저전력 NPU에서..."
       responses:
         '202':
           description: 시작함
@@ -778,7 +859,7 @@ paths:
       tags: [5. 백엔드 → DRAFTER·JUDGE]
       operationId: judgeGetStatus
       summary: '백엔드 ← JUDGE: 진행 상황'
-      description: '2초마다 묻습니다.'
+      description: '2초마다 묻습니다. 단계는 나누지 않고 status만 줍니다. 한 기준이라도 평가를 마쳤으면 done이고, 두 기준 모두 실패하면 failed입니다.'
       x-caller: [backend]
       parameters:
       - {name: judgement_id, in: path, required: true, schema: {type: string}}
@@ -794,7 +875,11 @@ paths:
                 properties:
                   judgement_id: {type: string}
                   status: {$ref: '#/components/schemas/JobStatus'}
-                  error: {type: [string, 'null']}
+                  error:
+                    type: [string, 'null']
+                    enum: [evidence_search_failed, internal_error, null]
+                    description: failed일 때 이유 코드. evidence_search_failed는 SCOUT에서 근거 특허나 논문을 찾지 못한 것이 아니라 검색 자체가 실패한 경우입니다.
+              example: {judgement_id: j_501, status: running, error: null}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
@@ -845,6 +930,61 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/JudgeResult'}
+              examples:
+                done:
+                  summary: 두 기준 모두 평가함
+                  value:
+                    judgement_id: j_501
+                    draft_id: d_402
+                    content:
+                      final_score: 6.75
+                      score_max: 10
+                      status: done
+                      feedback: 두 기준의 평가를 마쳤습니다. 연산 순서를 바꾸는 방법은 구체적이지만 전력 절감 목표의 근거가 부족합니다.
+                      modules:
+                      - key: feasibility
+                        name: 실현 가능성
+                        score: 7.0
+                        weight: 0.5
+                        status: done
+                        feedback: 비슷한 스케줄링 방법이 특허에 공개돼 있어 구현 방향은 타당합니다. 전력 절감 목표를 확인할 실험 방법을 더 적어야 합니다.
+                        evidence:
+                        - {type: patent, id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, year: 2021}
+                      - key: originality
+                        name: 독창성
+                        score: 6.5
+                        weight: 0.5
+                        status: done
+                        feedback: 분산 학습과 결합한 점이 기존 특허·논문과 다릅니다. 기존 방법과의 차이를 표로 정리해야 합니다.
+                        evidence:
+                        - {type: patent, id: US11823456B2, title: Distributed learning system for edge devices, year: 2020}
+                        - {type: paper, id: p_10021, title: Example paper on memory-aware operation scheduling, year: 2023}
+                partial:
+                  summary: 한 기준만 평가함 (최종 점수 없음)
+                  value:
+                    judgement_id: j_502
+                    draft_id: d_402
+                    content:
+                      final_score: null
+                      score_max: 10
+                      status: partial
+                      feedback: 완료하지 못한 기준이 있어 최종 점수를 내지 않았습니다.
+                      modules:
+                      - key: feasibility
+                        name: 실현 가능성
+                        score: 7.0
+                        weight: 0.5
+                        status: done
+                        feedback: 비슷한 스케줄링 방법이 특허에 공개돼 있어 구현 방향은 타당합니다.
+                        evidence:
+                        - {type: patent, id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, year: 2021}
+                      - key: originality
+                        name: 독창성
+                        score: null
+                        weight: 0.5
+                        status: failed
+                        feedback: 근거 검색에 실패했습니다.
+                        evidence: []
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
@@ -1046,7 +1186,12 @@ components:
       properties:
         draft_id: {type: string}
         spot_index: {type: integer, description: 계획서를 쓴 블루스팟 번호}
-        content: {type: object, description: 계획서 내용}
+        content:
+          type: object
+          required: [markdown]
+          description: 계획서 내용
+          properties:
+            markdown: {type: string, minLength: 1, description: '계획서 전체 본문(Markdown). 제목, 문단, 목록, 표, 굵은 글씨 같은 기본 문법만 쓰고 HTML과 이미지는 넣지 않습니다. JUDGE는 이 글을 평가합니다.'}
 
     DraftRevisionRequest:
       type: object
@@ -1067,24 +1212,107 @@ components:
 
     DraftComment:
       type: object
-      required: [selected_text, text_before, text_after, comment]
-      description: 계획서에서 드래그한 글 하나와 거기에 단 코멘트.
+      required: [start, end, selected_text, comment]
+      description: 계획서에서 드래그한 글 하나의 위치와 거기에 단 코멘트. 위치는 고치려는 계획서의 `content.markdown` 원문을 기준으로 백엔드가 찾아 넣습니다.
       properties:
-        selected_text: {type: string, minLength: 1, description: 드래그한 글 그대로. 고치는 단위입니다.}
-        text_before: {type: string, description: 드래그한 글 바로 앞의 글 조금. 같은 글이 여러 번 나올 때 어느 것인지 구분하는 데 씁니다. 계획서의 맨 앞이면 빈 문자열.}
-        text_after: {type: string, description: 드래그한 글 바로 뒤의 글 조금. 쓰임은 text_before와 같습니다. 계획서의 맨 끝이면 빈 문자열.}
+        start: {type: integer, minimum: 0, description: 드래그한 글의 첫 글자 위치. 원문의 맨 앞 글자가 0이며 유니코드 코드 포인트 단위로 셉니다(마크다운 기호·공백·줄바꿈 포함).}
+        end: {type: integer, minimum: 1, description: '드래그한 글의 마지막 글자 바로 다음 위치. start보다 큽니다. 세는 방법은 start와 같습니다.'}
+        selected_text: {type: string, minLength: 1, description: start부터 end 앞까지의 원문 그대로(사이에 있는 마크다운 기호 포함). 고치는 단위이며 위치가 맞는지 확인하는 데도 씁니다.}
         comment: {type: string, minLength: 1, description: 사용자가 단 코멘트 그대로}
 
     JudgeResult:
       type: object
       required:
       - judgement_id
+      - draft_id
       - content
       description: JUDGE의 검증 결과.
       properties:
         judgement_id: {type: string}
-        draft_id: {type: string}
-        content: {type: object, description: 검증 결과}
+        draft_id: {type: string, description: 평가한 계획서 번호}
+        content: {$ref: '#/components/schemas/JudgeContent'}
+
+    JudgeContent:
+      type: object
+      required: [final_score, score_max, status, feedback, modules]
+      description: 기준별 점수, 최종 점수, 피드백.
+      properties:
+        final_score: {type: [number, 'null'], minimum: 0, maximum: 10, description: 최종 점수. 기준별 점수에 weight를 곱해 더한 값입니다. 한 기준이라도 실패하면 null입니다(0점이 아님).}
+        score_max: {type: integer, const: 10, description: 만점}
+        status: {type: string, enum: [done, partial], description: done 모든 기준을 평가함. partial 일부 기준만 평가함. 작업 상태(JobStatus)와는 다른 값입니다.}
+        feedback: {type: string, description: 종합 피드백(한국어)}
+        modules:
+          type: array
+          description: 평가 기준별 결과. PoC에서는 실현 가능성과 독창성 두 개이며, 기준이 늘면 항목이 더해집니다.
+          items: {$ref: '#/components/schemas/JudgeModule'}
+
+    JudgeModule:
+      type: object
+      required: [key, name, score, weight, status, feedback, evidence]
+      description: 평가 기준 하나의 결과.
+      properties:
+        key: {type: string, description: '기준 이름표. PoC에서는 feasibility(실현 가능성), originality(독창성)', examples: [feasibility]}
+        name: {type: string, description: 화면에 보일 기준 이름, examples: [실현 가능성]}
+        score: {type: [number, 'null'], minimum: 0, maximum: 10, description: 기준 점수. 실패하면 null입니다.}
+        weight: {type: number, minimum: 0, maximum: 1, description: 최종 점수에서 차지하는 비율. PoC에서는 둘 다 0.5입니다.}
+        status: {type: string, enum: [done, failed]}
+        feedback: {type: string, description: 점수의 이유와 계획서에서 고칠 점(한국어). 실패하면 실패한 이유}
+        evidence:
+          type: array
+          description: 판단의 근거로 쓴 특허와 논문. SCOUT 검색 결과에 있던 것만 담습니다. 없으면 빈 배열.
+          items:
+            type: object
+            required: [type, id, title, year]
+            properties:
+              type: {type: string, enum: [patent, paper], description: patent 특허, paper 논문}
+              id: {type: string, description: 특허면 patent_id, 논문이면 paper_id}
+              title: {type: string}
+              year: {type: [integer, 'null'], description: 특허는 최초 우선일 연도, 논문은 발표 연도}
+
+    EvidenceSearchRequest:
+      type: object
+      required: [query]
+      properties:
+        query: {type: string, minLength: 1, maxLength: 500, description: JUDGE가 계획서를 읽고 쓴 자연어 질의 한 문장(한국어 또는 영어)}
+        limit: {type: integer, minimum: 1, maximum: 50, default: 10, description: 종류마다 받을 건수}
+        types:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          default: [patent, paper]
+          description: 찾을 자료 종류. patent 특허, paper 논문
+          items: {type: string, enum: [patent, paper]}
+
+    EvidenceSearchResponse:
+      type: object
+      required: [patents, papers]
+      properties:
+        patents:
+          type: array
+          description: 근거 특허. 관련도 높은 순, 없으면 빈 배열.
+          items:
+            allOf:
+            - $ref: '#/components/schemas/PatentSummary'
+            - type: object
+              required: [year, abstract]
+              properties:
+                abstract: {type: [string, 'null'], description: 초록 전체}
+        papers:
+          type: array
+          description: 근거 논문. 관련도 높은 순, 없으면 빈 배열.
+          items: {$ref: '#/components/schemas/PaperSummary'}
+
+    PaperSummary:
+      type: object
+      required: [paper_id, title, year, abstract]
+      properties:
+        paper_id: {type: string, description: 논문 DB의 고유 번호}
+        title: {type: string}
+        year: {type: [integer, 'null'], description: 발표 연도}
+        abstract: {type: [string, 'null'], description: 초록 전체}
+        venue: {type: [string, 'null'], description: 학회나 저널 이름}
+        doi: {type: [string, 'null']}
+        relevance: {type: [number, 'null'], description: '검색 관련도(0~1, 클수록 관련 높음)'}
 
     MapResult:
       type: object
@@ -1150,7 +1378,7 @@ components:
 
     BlueSpot:
       type: object
-      required: [spot_index, x, y, density_zone, hypothesis_en, hypothesis_ko, keywords, cited_patent_ids, neighbor_patents]
+      required: [spot_index, x, y, density_zone, title_ko, hypothesis_en, hypothesis_ko, keywords, cited_patent_ids, neighbor_patents]
       properties:
         spot_index: {type: integer, minimum: 1, maximum: 5, description: 유망한 순서(1번이 가장 유망)}
         x: {type: number, minimum: 0, maximum: 100, description: 블루스팟 격자 칸 가운데의 가로 좌표}
@@ -1159,13 +1387,19 @@ components:
           type: string
           enum: [A, B, C, D, E]
           description: 블루스팟 자리의 밀도 구간(밀도 상위 비율). A 0~1%, B 1~5%, C 5~10%, D 10~25%, E 25~50%. 밀도 하위 50%에서는 블루스팟을 찾지 않습니다.
+        title_ko:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 20
+          description: 블루스팟 제목(한국어, 공백 포함 20자 이내). 가설의 한국어 번역에서 대상과 핵심 방법이 드러나게 뽑습니다. 다시 뽑아도 조건을 못 맞추면 null이며, 가설은 그대로 옵니다.
         hypothesis_en: {type: string, description: '가설 원문(영어 240~360단어). 근거 특허 번호를 대괄호로 묶어 인용합니다(예: [KR102456789B1]).'}
         hypothesis_ko: {type: string, description: 가설 한국어 번역}
         keywords:
           type: array
           minItems: 0
-          maxItems: 5
-          description: 가설 검수 때 함께 뽑은 핵심어(한국어). 가설 본문이나 인용 특허의 문제/해결 문장에 근거가 있는 것만 남깁니다.
+          maxItems: 3
+          uniqueItems: true
+          description: 가설의 핵심어 3개(한국어). 검수를 통과한 가설의 한국어 번역에서 제목과 함께 뽑으며, 번역문에 실제로 나온 말만 씁니다. 다시 뽑아도 3개를 못 채우면 조건에 맞는 것만 담습니다(3개보다 적을 수 있음).
           items: {type: string}
         cited_patent_ids:
           type: array
