@@ -1,7 +1,7 @@
 openapi: 3.1.0
 
 info:
-  title: BlueSpot PoC API 명세 (초안)
+  title: BlueSpot PoC API 명세
   version: 0.1.0
   summary: 백엔드, SCOUT, TELLER·DRAFTER·JUDGE 사이에 오가는 요청과 응답
   description: |
