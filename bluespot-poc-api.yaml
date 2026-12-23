@@ -16,10 +16,10 @@ info:
     ## 구성
     | 위치 | 구성 요소 |
     |---|---|
-    | 채팅용 GPU 서버(연구실) | 채팅 LLM을 돌리는 GPU. 백엔드가 이 서버에 직접 접속해 GPU만 씁니다. |
+    | 채팅용 GPU 서버(연구실) | 채팅 LLM을 돌리는 GPU. 백엔드가 이 서버에 직접 접속해 GPU만 씁니다. SCOUT이 질문을 분석할 때 쓰는 LLM도 이 서버에 있습니다. |
     | GPU 서버(연구실) | TELLER 계산 전부(지도, 군집, 블루스팟 찾기, 생성모델 학습, 가설 쓰기)와 TELLER가 쓰는 모델 |
     | 외부 LLM API(OpenAI) | JUDGE가 쓰는 GPT-6 Luna(`gpt-6-luna`). JUDGE 서버가 직접 부르며, API 키는 JUDGE 서버의 환경 변수에만 둡니다. |
-    | AWS | SCOUT(LLM 포함), DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장, 논문 DB |
+    | AWS | SCOUT, DB1 특허 메타, DB2 특허 전문·SCOUT 검색용 벡터·TELLER용 P/S 벡터와 문제/해결 문장, 논문 DB |
     | AWS EC2 | 프론트·백엔드(한 EC2), DB3 사용자 세션·워크플로우(다른 EC2, 백엔드만 접속), TELLER 창구(요청을 받아 GPU 서버에 넘김), DRAFTER, JUDGE (엔진마다 따로) |
 
     - 특허 DB(DB1·DB2)와 논문 DB는 SCOUT만 직접 읽습니다.
@@ -28,12 +28,12 @@ info:
     - 백엔드가 SCOUT과 각 엔진을 부르고, 사용자가 지금 어느 단계에 있는지 관리합니다.
     - 채팅 답은 백엔드가 연구실의 채팅용 GPU 서버에 직접 접속해 그 GPU로 채팅 LLM을 돌려 만들고, 대화는 백엔드가 DB3에 저장합니다. DB3에는 백엔드만 접속합니다.
     - DRAFTER는 외부 LLM API를 쓰고, TELLER는 GPU 서버에서 계산하며, JUDGE는 외부 LLM API(OpenAI GPT-6 Luna)를 씁니다. 평가할 계획서 본문과 SCOUT에서 찾은 근거 내용은 OpenAI API로 전송됩니다.
-    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, TELLER 창구(EC2) ↔ GPU 서버, JUDGE(EC2) ↔ OpenAI API. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
+    - 이 문서에 없는 구간: 프론트 ↔ 백엔드, 백엔드 ↔ DB3, 백엔드 ↔ 채팅용 GPU 서버, SCOUT ↔ 채팅용 GPU 서버, TELLER 창구(EC2) ↔ GPU 서버, JUDGE(EC2) ↔ OpenAI API. 벡터는 GPU 서버의 TELLER가 SCOUT에서 직접 받으므로 EC2를 거치지 않습니다.
 
     ## 흐름
     1. **검색·분석** (한 번에 진행)
        1.1 사용자가 조건(기간, 국가: 한국·미국)을 버튼으로 고르고 첫 질문을 씁니다.
-       1.2 백엔드 → SCOUT `POST /search` (질문 + 조건 + 채팅 로그) → 범위 번호, 범위 안 특허 전체의 메타, 집계(연도별·국가별·IPC별·출원인별·법적 상태별 건수)를 한 번에 받습니다. SCOUT의 LLM은 채팅 로그를 읽어 검색어를 만듭니다. 성장률 같은 파생 수치는 백엔드가 집계로 계산합니다.
+       1.2 백엔드 → SCOUT `POST /search` (질문 + 조건 + 채팅 로그) → 범위 번호, 범위 안 특허 전체의 메타, 집계(연도별·국가별·IPC별·출원인별 건수)를 한 번에 받습니다. SCOUT의 LLM은 채팅 로그를 읽어 검색어를 만듭니다. 성장률 같은 파생 수치는 백엔드가 집계로 계산합니다.
        1.3 조건은 버튼으로만 바꿉니다. 바꾸면 `/search`를 다시 불러 새 범위와 새 집계를 받습니다.
        1.4 특허 목록은 1.2에서 받은 메타로 보여 줍니다. 청구항까지 필요한 특허 한 건은 `GET /patents/{patent_id}`로 읽습니다.
        1.5 사용자의 질문에는 백엔드가 LLM으로 답합니다(SCOUT을 부르지 않음). 채팅 로그는 다음 `/search` 때 함께 보냅니다.
@@ -66,6 +66,8 @@ info:
     - 항목 이름은 snake_case, 주소 앞에는 `/v1`을 붙입니다.
     - 인증은 호출하는 쪽마다 다른 키를 `X-Api-Key` 헤더로 보냅니다.
     - `x-caller`는 그 요청을 부르는 쪽입니다.
+    - SCOUT은 같은 세션(`session_id`, `X-Session-Id`)의 요청을 들어온 순서대로 하나씩 처리합니다. 앞 요청이 끝나야 다음 요청을 시작합니다.
+    - SCOUT은 요청 종류(검색, 벡터·전문, 읽기)마다 동시에 처리하는 수가 정해져 있고, 넘치면 들어온 순서대로 줄을 세웁니다. 줄이 가득 차거나 오래 기다리면 503 `busy`와 `Retry-After` 헤더(초)로 바로 알립니다. 이때는 그 시간 뒤에 다시 부릅니다.
 
     ## 주소
     | 서비스 | 주소 |
@@ -79,7 +81,7 @@ servers:
   variables:
     scout_url:
       default: https://scout.example.invalid
-      description: SCOUT 서버 주소
+      description: SCOUT 서버 주소. 끝에 `/poc`를 붙여 적습니다(예 `http://SCOUT주소/poc`). 그러면 요청 주소는 `/poc/v1/search`처럼 됩니다.
 
 tags:
 - name: 1. 백엔드 → SCOUT · 검색·분석
@@ -107,10 +109,19 @@ paths:
         사용자가 버튼·드롭다운으로 고른 조건(`conditions`, 필수)과 첫 질문 문장(`message`)을 보냅니다.
         SCOUT은 문장으로 검색하고 조건으로 거른 뒤 범위를 만들고, 범위 안 특허 전체의 메타(`patents`, 청구항 제외)와 집계(`stats`)까지 한 번에 돌려줍니다. 백엔드는 이 메타를 화면 목록과 TELLER 요청에 그대로 씁니다. 성장률 같은 파생 계산은 백엔드가 합니다. 조건을 바꿔 다시 부르면 새 범위가 생기고, 이전 범위는 바뀌지 않습니다.
         조건 변경은 버튼으로만 합니다. 채팅 문장은 조건을 바꾸지 않습니다.
-        `chat_log`는 SCOUT의 LLM이 읽어 검색어를 만드는 데 씁니다. SCOUT은 저장하지 않습니다.
+        `chat_log`는 SCOUT의 LLM이 읽어 검색어를 만드는 데 씁니다. SCOUT은 저장하지 않습니다. `message`가 `chat_log`에 없으면 맨 앞에 넣어 함께 읽습니다.
         결과가 0건이어도 200으로 응답합니다.
-        `base_scope_id`로 준 범위가 없으면 404 `not_found`.
+        `base_scope_id`로 준 범위가 없거나 지운 범위면 404 `not_found`.
         시간 안에 검색이 끝나지 않으면 504 `timeout`.
+
+        **검색 방식**
+        - 검색 대상은 IPC G06 특허(한국·미국, 약 195만 패밀리)입니다.
+        - 영문 키워드 검색과 한국어 원문 키워드 검색을 함께 합니다. 한국어 원문 검색은 영문 제목·초록이 없는 한국 특허를 찾기 위한 것입니다.
+        - 조건은 `conditions`(기간, 국가)만 씁니다. 문장에 나라·기간·기업 이름이 있어도 조건으로 쓰지 않고, 기업 이름이 있었으면 `warnings`에 적습니다.
+        - 특허 단위는 패밀리입니다. 패밀리마다 한 줄이고, 보이는 공보(`patent_id`)는 패밀리 대표 공보가 조건 국가에 맞으면 그것, 아니면 조건 국가 공보 중 등록 공보, 그다음 최근 공보입니다.
+        - 범위에는 관련도 순으로 최대 1,000건을 넣습니다. 검색에 맞은 특허가 더 많으면 `warnings`에 전체 건수를 적습니다.
+        - 질의 분석 LLM을 쓸 수 없으면 503 `unavailable`, 요청이 몰리면 503 `busy`.
+        - 결과가 덜 좋아진 경우(예: 한국어 원문 검색 실패)는 200으로 주고 `warnings`에 이유를 적습니다.
       x-caller: [backend]
       requestBody:
         required: true
@@ -147,38 +158,45 @@ paths:
                 scope:
                   scope_id: s_202
                   base_scope_id:
-                  query_text: 온디바이스 AI
+                  query_text: 온디바이스 AI 쪽 기술 공백을 찾고 싶어
                   conditions:
                   - {key: priority_year, label: 기간, value_text: 2020년 이후, value: {from: 2020}}
                   - {key: country, label: 국가, value_text: 한국, value: [KR]}
-                  patent_count: 1620
-                  created_at: '2026-12-20T15:40:00+09:00'
+                  patent_count: 1000
+                  created_at: '2026-12-23T07:35:15.011682+00:00'
                 patents:
                 - patent_id: KR102456789B1
+                  family_id: '61234567'
                   title: 저전력 NPU를 위한 연산 스케줄링 방법
+                  title_en: Operation scheduling method for low-power NPU
                   display_number: KR 10-2456789 B1
                   year: 2021
                   applicants:
-                  - 삼성전자
-                  relevance: 0.91
+                  - 삼성전자주식회사
+                  relevance: 1.0
                   priority_date: '2021-03-04'
-                  legal_status: registered
                   ipc:
                   - G06N 3/063
                   country: KR
+                  pub_type: grant
+                  pub_date: '2023-01-02'
                   abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법...
+                  source_url: https://patents.google.com/patent/KR102456789B1/en
                 stats:
-                  patent_count: 1620
-                  family_count: 1180
-                  by_year: [{key: '2020', count: 310}, {key: '2021', count: 402}]
-                  by_country: [{key: KR, count: 1620}]
-                  by_ipc: [{key: G06N, label: 인공지능·신경망, count: 640}]
-                  by_applicant: [{key: 삼성전자, count: 212}]
-                  by_legal_status: [{key: registered, count: 820}]
+                  patent_count: 1000
+                  family_count: 1000
+                  by_year: [{key: '2020', count: 164}, {key: '2021', count: 192}]
+                  by_country: [{key: KR, count: 1000}]
+                  by_ipc: [{key: G06N, count: 748}, {key: G06F, count: 375}]
+                  by_applicant: [{key: 삼성전자주식회사, count: 103}, {key: 한국전자통신연구원, count: 35}]
+                warnings:
+                - 주제와 조건에 맞는 특허 6,786건 중 관련도 상위 1,000건만 범위에 넣음
+                search: {backend: gb10, cache_hit: false, mode: keyword, keyword_matched: 6786, korean_hits: 179, scope_cap: 1000, llm_ms: 1650, db_ms: 160, total_ms: 1900}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
         '504': {$ref: '#/components/responses/Error'}
 
   /scopes/{scope_id}:
@@ -186,6 +204,7 @@ paths:
       tags: [2. 백엔드 → SCOUT · 범위 읽기]
       operationId: getScope
       summary: '범위의 조건과 건수'
+      description: 지운 범위나 없는 범위는 404 `not_found`. 범위 안 특허 메타는 `/search` 응답으로 이미 받았으므로 여기서는 주지 않습니다.
       x-caller: [backend]
       parameters:
       - $ref: '#/components/parameters/ScopeId'
@@ -196,23 +215,27 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Scope'}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
     delete:
       tags: [2. 백엔드 → SCOUT · 범위 읽기]
       operationId: deleteScope
       summary: '범위 지우기'
-      description: 사용자가 화면에서 범위를 지울 때 부릅니다. 지우기 전까지는 보관합니다. 이미 이 범위로 엔진이 만든 결과는 지우지 않습니다.
+      description: 사용자가 화면에서 범위를 지울 때 부릅니다. 지우기 전까지는 보관합니다. 이미 이 범위로 엔진이 만든 결과는 지우지 않습니다. 이미 지운 범위를 다시 지우면 404 `not_found`.
       x-caller: [backend]
       parameters:
       - $ref: '#/components/parameters/ScopeId'
       - {$ref: '#/components/parameters/SessionIdHeader'}
       responses:
         '204': {description: 지움}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
 
   /patents/{patent_id}:
     get:
@@ -220,7 +243,11 @@ paths:
       - 2. 백엔드 → SCOUT · 범위 읽기
       operationId: getPatent
       summary: '특허 한 건 (메타 + 요약)'
-      description: 화면에서 목록의 행이나 지도의 점을 눌렀을 때 백엔드가 씁니다. 청구항까지 줍니다.
+      description: |
+        화면에서 목록의 행이나 지도의 점을 눌렀을 때 백엔드가 씁니다. 청구항까지 줍니다.
+        - `patent_id`는 공보 번호(예 `KR1027153230000B1`, `US20240412358A1`)입니다. 대소문자는 가리지 않습니다.
+        - 청구항은 항마다 한 줄이고 앞에 `1. ` 꼴 번호가 붙습니다. DB에 청구항이 없는 공보(미국 공개 공보 일부)는 원문에서 읽습니다.
+        - 원문을 읽지 못하거나 청구항 자료가 없으면 `claims`는 빈 배열이고 `warnings`에 이유를 적습니다.
       x-caller: [backend]
       parameters:
       - $ref: '#/components/parameters/PatentId'
@@ -233,23 +260,29 @@ paths:
               schema: {$ref: '#/components/schemas/PatentMeta'}
               example:
                 patent_id: KR102456789B1
+                family_id: '61234567'
                 title: 저전력 NPU를 위한 연산 스케줄링 방법
+                title_en: Operation scheduling method for low-power NPU
                 display_number: KR 10-2456789 B1
                 year: 2021
                 applicants:
-                - 삼성전자
+                - 삼성전자주식회사
                 priority_date: '2021-03-04'
-                legal_status: registered
                 ipc:
                 - G06N 3/063
                 country: KR
+                pub_type: grant
+                pub_date: '2023-01-02'
                 abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법...
+                source_url: https://patents.google.com/patent/KR102456789B1/en
                 claims:
                 - 1. 신경망 연산을 수행하는 NPU에서...
                 - 2. 제1항에 있어서...
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
 
   /patents:batch-vectors:
     post:
@@ -262,7 +295,11 @@ paths:
         - 임베딩한 텍스트: `problem` 앞뒤 공백을 정리하고 공백 하나 뒤에 `solution`을 이은 한 문단(라벨 없음). 초록이 아닙니다.
         - TELLER는 응답의 `model`, `revision`, `dim`이 위와 다르면 작업을 failed(`vector_spec_mismatch`)로 끝냅니다.
         - 벡터는 JSON 숫자 배열이 아니라 `vector_b64`(float32 little-endian 4,096개를 base64로)로 보냅니다. 숫자 배열보다 약 1/5 크기입니다.
-        - 한 번에 1,000개까지 받으므로 범위가 크면 나눠서 부릅니다. P/S 벡터가 없는 번호는 `missing`에 담습니다.
+        - 한 번에 1,000개까지 받으므로 범위가 크면 나눠서 부릅니다. 1,000개를 넘으면 400 `invalid_request`. P/S 벡터가 없는 번호는 `missing`에 담습니다.
+        - 번호는 앞뒤 공백을 무시하고 같은 번호는 한 번만 돌려줍니다. 같은 패밀리의 다른 번호는 각각 돌려주며 `family_id`와 벡터가 같습니다.
+        - 벡터는 DB에 float16으로 저장한 값을 float32로 바꿔 보냅니다. 원래 float32 값과 float16 반올림만큼(약 0.001) 다릅니다.
+        - `problem`, `solution`은 벡터를 만든 영어 문장입니다(한국 특허도 영어).
+        - 1,000개 응답은 약 23MB, 1.3초입니다.
       x-caller: [teller]
       parameters:
       - {$ref: '#/components/parameters/SessionIdHeader'}
@@ -290,8 +327,8 @@ paths:
                 items:
                 - patent_id: KR102456789B1
                   family_id: '61234567'
-                  problem: 저전력 NPU에서 연산 순서가 고정돼 있어 전력 소모가 크다.
-                  solution: 연산 그래프를 분석해 메모리 접근이 적은 순서로 연산을 다시 배치한다.
+                  problem: The operation order on a low-power NPU is fixed, which leads to high power consumption.
+                  solution: The operation graph is analyzed and operations are reordered to reduce memory accesses.
                   vector_b64: 'AAAgPwAAgL4AAKA9...'
                 - patent_id: US11823456B2
                   family_id: '70011223'
@@ -303,6 +340,7 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
 
   /patents:batch-fulltexts:
     post:
@@ -311,7 +349,11 @@ paths:
       summary: 'ID 목록 → 특허 전문 (DB2)'
       description: |
         DRAFTER가 계획서를 쓸 때 부릅니다. `POST /drafts`로 받은 블루스팟의 근거 특허(`neighbor_patents`) 번호를 보내면 특허별 전문을 돌려줍니다.
-        - 한 번에 1,000개까지 받습니다. 전문이 없는 번호는 `missing`에 담습니다.
+        - 한 번에 1,000개까지 받습니다. 1,000개를 넘으면 400 `invalid_request`. 전문이 없는 번호는 `missing`에 담습니다.
+        - 번호는 앞뒤 공백을 무시하고 같은 번호는 한 번만 돌려줍니다.
+        - `full_text`는 제목, `[Abstract]`, `[Claims]`, `[Description]` 순서의 글 하나입니다. 설명은 원문의 소제목과 문단 그대로입니다.
+        - 원문을 읽다 실패한 번호는 `missing`에 넣고 `warnings`에 적습니다. 하나도 읽지 못하면 500 `internal_error`.
+        - 1,000개 응답은 약 80MB, 16초입니다. 큰 범위는 나눠 부르는 것이 좋습니다.
       x-caller: [drafter]
       parameters:
       - {$ref: '#/components/parameters/SessionIdHeader'}
@@ -334,14 +376,15 @@ paths:
               example:
                 items:
                 - patent_id: KR102456789B1
-                  full_text: 저전력 NPU를 위한 연산 스케줄링 방법...
+                  full_text: "저전력 NPU를 위한 연산 스케줄링 방법\n\n[Abstract]\n저전력 NPU에서...\n\n[Claims]\n1. 신경망 연산을 수행하는 NPU에서...\n\n[Description]\n기술분야..."
                 - patent_id: US11823456B2
-                  full_text: Distributed learning system for edge devices...
+                  full_text: "Distributed learning system for edge devices\n\n[Abstract]\n...\n\n[Claims]\n1. A system comprising...\n\n[Description]\nBACKGROUND\n..."
                 missing:
                 - KR100000000B1
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
 
   /evidence:search:
     post:
@@ -350,16 +393,16 @@ paths:
       summary: '자연어 질의 → 근거 특허·논문 목록 (DB 전체)'
       description: |
         JUDGE가 계획서를 평가할 때 부릅니다. `/search`와 달리 범위를 만들지 않고, 조건과 채팅 로그 없이 자연어 질의만 받습니다.
-        - 질의 분석, 단어 검색, 의미 검색, 순위 매기기는 SCOUT의 기존 검색 로직을 그대로 씁니다. JUDGE는 질의를 보내고 결과만 받습니다.
+        - 질의 분석, 키워드 검색, 순위 매기기는 SCOUT의 기존 검색 로직을 그대로 씁니다. JUDGE는 질의를 보내고 결과만 받습니다.
         - 질의는 JUDGE의 에이전트가 계획서를 읽고 직접 씁니다. 채팅 로그는 쓰지 않습니다.
         - 질의 형식: "[대상·상황]에서 [방법]으로 [문제 해결·효과]하는 기술". 한 질의에는 기술 하나만 담습니다.
-        - 연도, 국가, 회사 이름은 질의에 넣지 않습니다. SCOUT이 검색 조건으로 받아들여 결과를 좁힐 수 있기 때문입니다.
+        - 연도, 국가, 회사 이름은 질의에 넣지 않습니다. SCOUT은 문장에 있는 이런 말을 검색 조건으로 쓰지 않습니다.
         - 특허 DB와 논문 DB 전체에서 찾아 특허는 `patents`, 논문은 `papers`에 각각 관련도 높은 순으로 돌려줍니다. 같은 특허 패밀리는 한 건만 담습니다.
         - `types`로 특허나 논문 한쪽만 찾을 수 있습니다. 찾지 않은 쪽은 빈 배열입니다.
         - `limit`은 특허와 논문 각각에 적용합니다.
         - `abstract`는 자르지 않은 초록 전체입니다. 초록이 없으면 null입니다. 청구항과 논문 본문은 담지 않습니다.
         - 계획서 하나를 평가하는 동안 최대 40번쯤 부릅니다. 한 번에 종류마다 3~5건을 받습니다.
-        - 결과가 없으면 200과 빈 배열을 돌려줍니다. 검색 자체가 실패하면 500이나 504로 알립니다. JUDGE는 두 경우를 다르게 처리합니다.
+        - 결과가 없으면 200과 빈 배열을 돌려줍니다. 검색 자체가 실패하면 500, 503, 504로 알립니다. JUDGE는 두 경우를 다르게 처리합니다.
       x-caller: [judge]
       parameters:
       - {$ref: '#/components/parameters/SessionIdHeader'}
@@ -405,6 +448,7 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
         '504': {$ref: '#/components/responses/Error'}
 
   /maps:
@@ -450,7 +494,7 @@ paths:
               session_id: 7d0c2a4e-5b1f-4c9e-9a3d-2f6b8e1c0a77
               scope_id: s_202
               patents:
-              - {patent_id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, display_number: KR 10-2456789 B1, year: 2021, applicants: [삼성전자], priority_date: '2021-03-04', legal_status: registered, ipc: [G06N 3/063], country: KR, abstract: 저전력 NPU에서...}
+              - {patent_id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, display_number: KR 10-2456789 B1, year: 2021, applicants: [삼성전자], priority_date: '2021-03-04', ipc: [G06N 3/063], country: KR, abstract: 저전력 NPU에서...}
               resolution: default
       responses:
         '200':
@@ -612,8 +656,8 @@ paths:
                   keywords: [희소 연산, NPU 스케줄링, 동적 프루닝]
                   cited_patent_ids: [KR102456789B1, KR102511234B1]
                   neighbor_patents:
-                  - {patent_id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, display_number: KR 10-2456789 B1, year: 2021, applicants: [삼성전자], priority_date: '2021-03-04', legal_status: registered, ipc: [G06N 3/063], country: KR, abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법..., grounding_role: problem}
-                  - {patent_id: KR102511234B1, title: 양자화 신경망의 보정 방법, display_number: KR 10-2511234 B1, year: 2023, applicants: [LG전자], priority_date: '2022-05-11', legal_status: registered, ipc: [G06N 3/0495], country: KR, abstract: 양자화로 떨어진 신경망 정확도를 보정하는 방법..., grounding_role: solution}
+                  - {patent_id: KR102456789B1, title: 저전력 NPU를 위한 연산 스케줄링 방법, display_number: KR 10-2456789 B1, year: 2021, applicants: [삼성전자], priority_date: '2021-03-04', ipc: [G06N 3/063], country: KR, abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법..., grounding_role: problem}
+                  - {patent_id: KR102511234B1, title: 양자화 신경망의 보정 방법, display_number: KR 10-2511234 B1, year: 2023, applicants: [LG전자], priority_date: '2022-05-11', ipc: [G06N 3/0495], country: KR, abstract: 양자화로 떨어진 신경망 정확도를 보정하는 방법..., grounding_role: solution}
                 - spot_index: 2
                   x: 58.2
                   y: 24.0
@@ -624,7 +668,7 @@ paths:
                   keywords: [연합학습, 모델 분할, 통신 압축]
                   cited_patent_ids: [US11823456B2]
                   neighbor_patents:
-                  - {patent_id: US11823456B2, title: 엣지 장치용 분산 학습 시스템, display_number: 'US 11,823,456 B2', year: 2022, applicants: [Qualcomm], priority_date: '2021-07-19', legal_status: registered, ipc: [G06N 3/098], country: US, abstract: 엣지 장치들이 모델 일부만 주고받으며 함께 학습하는 시스템..., grounding_role: both}
+                  - {patent_id: US11823456B2, title: 엣지 장치용 분산 학습 시스템, display_number: US 11823456 B2, year: 2022, applicants: [Qualcomm], priority_date: '2021-07-19', ipc: [G06N 3/098], country: US, abstract: 엣지 장치들이 모델 일부만 주고받으며 함께 학습하는 시스템..., grounding_role: both}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
@@ -1029,13 +1073,19 @@ components:
         - 404 not_found: 없는 번호
         - 409 not_ready: 작업이 아직 끝나지 않음 / 409 job_failed: 작업이 failed·cancelled로 끝나 결과가 없음
         - 500 internal_error: 서버 내부 오류
+        - 503 busy: 요청이 몰려 지금 처리하지 못함. `Retry-After` 헤더(초) 뒤에 다시 부릅니다. (SCOUT)
+        - 503 unavailable: 질의 분석 LLM을 쓸 수 없어 검색하지 못함 (SCOUT `/search`, `/evidence:search`)
         - 504 timeout: 시간 초과
+      headers:
+        Retry-After:
+          description: 503 `busy`일 때만. 다시 부르기까지 기다릴 초.
+          schema: {type: integer}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
           example:
             code: not_found
-            message: scope s_999 not found
+            message: 범위(s_999)가 없음
 
   schemas:
     SessionId:
@@ -1080,6 +1130,26 @@ components:
           items:
             $ref: '#/components/schemas/PatentMeta'
         stats: {$ref: '#/components/schemas/ScopeStats'}
+        warnings:
+          type: array
+          description: 결과가 덜 좋아진 이유나 알릴 것(범위 상한에 걸림, 문장의 기업 이름을 조건으로 쓰지 않음 등). 비어 있으면 정상.
+          items: {type: string}
+        search: {$ref: '#/components/schemas/SearchInfo'}
+
+    SearchInfo:
+      type: object
+      description: 검색을 어떻게 했는지(확인·기록용). 화면에 보일 필요는 없습니다.
+      properties:
+        backend: {type: string, enum: [gb10, claude], description: 질의를 분석한 LLM. gb10은 채팅용 GPU 서버의 LLM}
+        cache_hit: {type: boolean, description: 같은 질문의 분석 결과를 다시 썼는지}
+        mode: {type: string, enum: [keyword], description: 검색 방식. keyword는 영문과 한국어 원문 키워드 검색}
+        keyword_matched: {type: [integer, 'null'], description: 영문 키워드 검색에 맞은 전체 특허 수}
+        korean_hits: {type: [integer, 'null'], description: 한국어 원문 검색으로 찾은 수(문장에 한글이 없으면 null)}
+        relax_level: {type: [integer, 'null'], description: 결과가 너무 적어 검색어 조건을 푼 단계(0이면 풀지 않음)}
+        scope_cap: {type: integer, description: 범위에 넣는 최대 특허 수}
+        llm_ms: {type: integer}
+        db_ms: {type: integer}
+        total_ms: {type: integer}
 
     Scope:
       type: object
@@ -1091,13 +1161,13 @@ components:
         base_scope_id: {type: [string, 'null']}
         query_text:
           type: string
-          description: SCOUT이 문장에서 읽은 검색 주제
+          description: SCOUT의 LLM이 문장과 채팅 로그에서 정리한 지금 검색 요청(한 문장)
         conditions:
           type: array
           description: 조건 목록. 비어 있으면 조건 없음.
           items: {$ref: '#/components/schemas/Condition'}
-        patent_count: {type: integer}
-        created_at: {type: string, format: date-time}
+        patent_count: {type: integer, description: 범위의 특허 수(패밀리마다 한 건)}
+        created_at: {type: string, format: date-time, description: UTC로 적습니다}
 
     ConditionInput:
       type: object
@@ -1145,22 +1215,25 @@ components:
           description: 화면에 보이는 특허 번호
         year: {type: [integer, 'null'], description: 최초 우선일 연도}
         applicants: {type: array, items: {type: string}}
-        relevance: {type: [number, 'null'], description: '검색 관련도(0~1, 클수록 관련 높음)'}
+        relevance: {type: [number, 'null'], description: '검색 관련도(0~1, 클수록 관련 높음). `/search`에서는 범위 안 1위가 1이고, 특허 한 건 조회에서는 없음'}
 
     PatentMeta:
-      description: DB1 메타.
+      description: DB1 메타. 값이 없는 칸은 응답에서 빠집니다.
       allOf:
       - $ref: '#/components/schemas/PatentSummary'
       - type: object
         properties:
+          family_id: {type: string, description: 특허 패밀리 번호}
+          title_en: {type: [string, 'null'], description: 영문 제목(있을 때)}
           abstract: {type: [string, 'null']}
-          keywords: {type: array, items: {type: string}}
-          source_url: {type: [string, 'null']}
+          source_url: {type: [string, 'null'], description: 원문 보기 주소(Google Patents)}
           priority_date: {type: string, format: date, description: 최초 우선일}
-          legal_status: {type: string, enum: [registered, pending, lapsed, rejected], description: 등록·공개(심사 중)·소멸·거절}
           ipc: {type: array, items: {type: string}}
           country: {type: string, enum: [KR, US], description: 국가 코드}
-          claims: {type: array, items: {type: string}, description: 청구항(특허 한 건 조회 때만)}
+          pub_type: {type: string, enum: [application, grant], description: 공개 공보 또는 등록 공보}
+          pub_date: {type: string, format: date, description: 공보 발행일}
+          claims: {type: array, items: {type: string}, description: '청구항(특허 한 건 조회 때만). 항마다 한 줄, 앞에 `1. ` 꼴 번호'}
+          warnings: {type: array, items: {type: string}, description: 특허 한 건 조회에서 청구항을 읽지 못한 이유 등}
 
     BatchRequest:
       type: object
@@ -1169,7 +1242,7 @@ components:
         patent_ids:
           type: array
           maxItems: 1000
-          description: 한 번에 1,000개까지
+          description: 한 번에 1,000개까지. 공보 번호(예 `KR1027153230000B1`). 앞뒤 공백과 대소문자는 가리지 않고, 같은 번호는 한 번만 처리합니다.
           items: {type: string}
 
     JobStatus:
@@ -1429,20 +1502,18 @@ components:
       - by_applicant
       properties:
         patent_count: {type: integer}
-        family_count: {type: [integer, 'null']}
+        family_count: {type: [integer, 'null'], description: 패밀리 수. 특허 하나가 패밀리 하나라 patent_count와 같습니다.}
         by_year: {type: array, description: "최초 우선일 연도별. key는 연도를 문자열로 적습니다(예: '2020').", items: {$ref: '#/components/schemas/CountItem'}}
-        by_country: {type: array, items: {$ref: '#/components/schemas/CountItem'}}
-        by_ipc: {type: array, description: 'IPC별(상위 top_n)', items: {$ref: '#/components/schemas/CountItem'}}
-        by_applicant: {type: array, description: 출원인별(상위 top_n), items: {$ref: '#/components/schemas/CountItem'}}
-        by_legal_status: {type: array, items: {$ref: '#/components/schemas/CountItem'}}
-      description: 범위 집계(분석 화면용 건수). SCOUT이 DB에서 셉니다.
+        by_country: {type: array, description: 패밀리에 그 나라 공보가 있으면 셉니다(조건 국가만). 한국·미국에 모두 낸 패밀리는 두 나라에 다 들어가 합이 patent_count보다 클 수 있습니다., items: {$ref: '#/components/schemas/CountItem'}}
+        by_ipc: {type: array, description: 'IPC 서브클래스별(예 G06N, 상위 top_n). 보이는 공보의 IPC 기준', items: {$ref: '#/components/schemas/CountItem'}}
+        by_applicant: {type: array, description: '출원인별(상위 top_n). 권리자가 있으면 권리자, 없으면 출원인. 대소문자·문장부호·회사 꼬리말(Co., Ltd., 주식회사 등) 차이는 한 회사로 묶고 가장 많이 쓴 표기를 key로 씁니다.', items: {$ref: '#/components/schemas/CountItem'}}
+      description: 범위 집계(분석 화면용 건수). SCOUT이 DB에서 셉니다. 같은 패밀리는 한 번만 셉니다.
 
     CountItem:
       type: object
       required: [key, count]
       properties:
         key: {type: string}
-        label: {type: [string, 'null'], description: 화면에 보일 이름(IPC 설명 등)}
         count: {type: integer}
 
     ChatTurn:
@@ -1457,7 +1528,7 @@ components:
       type: object
       required: [code, message]
       properties:
-        code: {type: string, enum: [invalid_request, unauthorized, not_found, not_ready, job_failed, internal_error, timeout]}
+        code: {type: string, enum: [invalid_request, unauthorized, not_found, not_ready, job_failed, internal_error, timeout, busy, unavailable]}
         message: {type: string}
 
     PeriodValue:
@@ -1509,8 +1580,12 @@ components:
             required: [patent_id, full_text]
             properties:
               patent_id: {type: string}
-              full_text: {type: string, description: 특허 전문 텍스트}
+              full_text: {type: string, description: '특허 전문 텍스트. 제목, [Abstract], [Claims], [Description] 순서'}
         missing:
           type: array
-          description: 전문이 없는 번호. 없으면 빈 배열.
+          description: 전문이 없는 번호(원문을 읽다 실패한 번호 포함). 없으면 빈 배열.
+          items: {type: string}
+        warnings:
+          type: array
+          description: 원문을 읽다 실패한 번호와 이유. 실패가 없으면 이 칸이 없습니다.
           items: {type: string}
