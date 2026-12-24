@@ -1,7 +1,7 @@
 openapi: 3.1.0
 
 info:
-  title: BlueSpot 화면 ↔ 백엔드 API 명세 (초안)
+  title: BlueSpot 화면 ↔ 백엔드 API 명세
   version: 0.1.0
   summary: 프론트(bluespot-web)가 백엔드(bluespot-api)를 부르는 주소
   description: |
@@ -9,23 +9,30 @@ info:
     `bluespot-poc-api.yaml`에 있고, 겹치는 모양(특허, 범위, 지도 결과 등)은 그 문서의 것을 그대로 가리킵니다.
 
     ## 읽는 법
-    - 태그 1~7은 **지금 백엔드 코드에 있는 주소**입니다. 코드(`backend/…/*Controller.kt`)를 보고 옮겼습니다.
-    - 태그 "제안"은 **아직 없는 주소**입니다. 목업 화면을 옮기며 필요해진 것이고, 정해진 것이 아닙니다.
-      이유와 DB·LLM 쪽 제안은 `화면-백엔드-설계-초안.md`에 있습니다.
-    - 이미 있는 응답에 더하자고 제안하는 칸은 설명 앞에 **(제안)** 이라고 적었습니다.
+    - 태그 번호는 사용자가 쓰는 순서입니다. 로그인하고, 탐색을 만들어 검색·분석, 지도, 계획서, 평가로 이어집니다.
+    - 지금 분석, 버전 같은 말의 뜻은 아래 "탐색 하나의 구조"에 있습니다.
+
+    ## 탐색 하나의 구조
+    - 사용자 → 프로젝트 → 탐색(세션) → 분석 → 지도 → 블루스팟(최대 5개) → 계획서 → 버전 → 코멘트. 프로젝트에 넣지 않은 탐색도 있습니다.
+    - **분석**은 검색할 때마다 하나 생깁니다. 새 분석은 보고 있던 분석 아래에 붙어 트리가 됩니다.
+    - 탐색에는 **지금 분석**(`last_analysis_id`)이 있습니다. 검색·지도·계획서·평가 주소는 모두 지금 분석의 것을 다룹니다.
+      다른 분석을 보려면 `PUT …/current-analysis`로 지금 분석을 바꿉니다. 검색하면 새 분석이 지금 분석이 됩니다.
+    - 완성된 지도는 다시 만들 수 없습니다. 계획서는 블루스팟마다 하나이고, 수정을 요청할 때마다 버전이 늘어납니다.
+    - 평가는 계획서마다 한 번입니다. 평가가 끝난 버전에 번호(1)가 붙고, 그 뒤로는 고칠 수 없습니다.
 
     ## 공통 규칙
     - 주소는 모두 `/api`로 시작합니다. 브라우저는 프론트 주소로 부르고 Next.js가 백엔드로 넘깁니다.
     - 로그인은 쿠키(서버 세션)입니다. 가입·로그인 말고는 모두 로그인이 필요하고, 안 돼 있으면 `401 unauthorized`입니다.
     - 요청과 응답의 칸 이름은 snake_case이고, 값이 없는 칸은 응답에서 빠집니다. 다만 엔진이 준 `content` 안의 값은 받은 그대로라 null도 그대로 옵니다(예: 평가의 `final_score`).
     - 남의 세션은 없는 것처럼 `404 not_found`로 답합니다.
+    - SCOUT·엔진을 부르는 주소는 그쪽에 문제가 있으면 `502`(`upstream_error`, `upstream_unreachable`, `upstream_invalid_response`)나 `504 upstream_timeout`으로 답합니다.
     - 오류는 모두 `{ "code": "...", "message": "..." }` 모양입니다. `code` 목록은 아래 Error에 있습니다.
 
     ## 오래 걸리는 일(지도·계획서·평가)의 흐름
     1. 시작 `POST` → `202`와 작업 번호
     2. 진행 상황 `GET …/progress` (화면이 2초마다 묻습니다). 시작 전이면 `404 not_found`
-    3. 결과 `GET …/result`. 끝나기 전이면 `409 not_ready`, 실패·취소로 끝났으면 `409 job_failed`
-    4. 도중 취소 `POST …/cancel`
+    3. 결과 `GET …/result`. 끝나기 전이면 `409 not_ready`, 실패·취소로 끝났으면 `409 job_failed`, 시작 전이면 `404 not_found`
+    4. 도중 취소 `POST …/cancel`. 시작 전이면 `404 not_found`, 이미 끝난 일이면 아무 일 없이 `204`
 
 servers:
   - url: http://localhost:8080
@@ -39,14 +46,14 @@ tags:
   - name: 5. 계획서
   - name: 6. 평가
   - name: 7. 채팅
-  - name: 제안
-    description: 아직 없는 주소. 정해지면 위 태그로 옮깁니다.
+  - name: 8. 프로젝트
 
 paths:
   /api/auth/signup:
     post:
       tags: [1. 로그인]
       summary: 가입하고 바로 로그인
+      description: 이메일 확인이 필요한 서버면(`GET /api/auth/email-verification`) 같은 브라우저에서 번호를 먼저 맞혀야 합니다.
       security: []
       requestBody:
         required: true
@@ -59,10 +66,67 @@ paths:
                 email: { type: string, format: email }
                 password: { type: string, minLength: 8, maxLength: 72 }
                 name: { type: string }
+                affiliation: { type: string, description: 소속(선택) }
       responses:
         "201": { description: 가입됨, content: { application/json: { schema: { $ref: "#/components/schemas/LoginUser" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "409": { description: 이미 가입한 이메일(`email_taken`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  /api/auth/email-verification:
+    get:
+      tags: [1. 로그인]
+      summary: 가입할 때 이메일 확인이 필요한지
+      description: 메일 발송 키를 넣은 서버에서만 필요합니다. 화면은 이 값으로 번호 칸을 보일지 정합니다.
+      security: []
+      responses:
+        "200":
+          description: 필요하면 true
+          content:
+            application/json:
+              schema: { type: object, required: [required], properties: { required: { type: boolean } } }
+    post:
+      tags: [1. 로그인]
+      summary: 이메일로 6자리 번호 보내기
+      description: 번호는 10분 동안 쓸 수 있습니다. 1분 안에는 다시 보내지 않고, 다시 보내면 앞 번호는 쓸 수 없습니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email], properties: { email: { type: string, format: email } } }
+      responses:
+        "200":
+          description: 보냄
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expires_at]
+                properties:
+                  expires_at: { type: string, format: date-time, description: 번호를 쓸 수 있는 마지막 시각 }
+        "409": { description: 이미 가입한 이메일(`email_taken`)이거나 보낸 지 1분이 안 됨(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /api/auth/email-verification/confirm:
+    post:
+      tags: [1. 로그인]
+      summary: 받은 번호 확인
+      description: 맞히면 이 브라우저에서 그 이메일로 가입할 수 있습니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email: { type: string, format: email }
+                code: { type: string, description: 6자리 번호 }
+      responses:
+        "204": { description: 확인됨 }
+        "400": { description: 번호가 틀림(`invalid_request`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "시간이 지났거나 5번 틀려 번호를 새로 받아야 함(`conflict`)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/auth/login:
     post:
@@ -102,7 +166,12 @@ paths:
     post:
       tags: [2. 탐색(세션)]
       summary: 새 탐색 만들기
-      description: 단계는 `search`로 시작합니다. 본문은 없습니다.
+      description: 단계는 `search`로 시작합니다. 본문은 없어도 되고, `project_id`를 주면 그 프로젝트에 넣어서 만듭니다.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, properties: { project_id: { type: string, format: uuid } } }
       responses:
         "201": { description: 만든 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
     get:
@@ -123,6 +192,57 @@ paths:
       summary: 탐색 하나
       responses:
         "200": { description: 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [2. 탐색(세션)]
+      summary: 탐색을 고정하거나 프로젝트에 넣기
+      description: 보낸 칸만 바꿉니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                pinned: { type: boolean }
+                project_id: { type: [string, "null"], format: uuid, description: 담을 프로젝트. null이면 프로젝트에서 뺍니다 }
+      responses:
+        "200": { description: 바뀐 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [2. 탐색(세션)]
+      summary: 탐색 지우기
+      description: 탐색과 그 안의 분석·지도·계획서·평가·대화가 함께 사라지고 되돌릴 수 없습니다.
+      responses:
+        "204": { description: 지움 }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/sessions/{session_id}/analyses:
+    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    get:
+      tags: [2. 탐색(세션)]
+      summary: 이 탐색의 분석 목록(트리)
+      description: 분석한 순서로 옵니다. `parent_id`로 트리를 그립니다.
+      responses:
+        "200":
+          description: 분석 목록
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Analysis" } }
+
+  /api/sessions/{session_id}/current-analysis:
+    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    put:
+      tags: [2. 탐색(세션)]
+      summary: 다른 분석 열기
+      description: 그 뒤로 검색·지도·계획서·평가 주소는 이 분석의 것을 돌려줍니다. 탐색을 다시 열 때도 이 분석이 열립니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [analysis_id], properties: { analysis_id: { type: string, format: uuid } } }
+      responses:
+        "200": { description: 바뀐 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
         "404": { $ref: "#/components/responses/Error" }
 
   /api/sessions/{session_id}/step:
@@ -148,7 +268,7 @@ paths:
     put:
       tags: [2. 탐색(세션)]
       summary: 고른 블루스팟 남기기
-      description: 번호를 빼고 보내면 고른 것을 지웁니다. 지도를 새로 만들면 백엔드가 지웁니다.
+      description: 분석마다 따로 남습니다. 번호를 빼고 보내면 고른 것을 지웁니다. 계획서를 쓰기 시작하면 그 블루스팟이 고른 것이 됩니다.
       requestBody:
         required: true
         content:
@@ -159,7 +279,8 @@ paths:
                 spot_index: { type: integer, minimum: 1 }
       responses:
         "200": { description: 바뀐 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
-        "400": { $ref: "#/components/responses/Error" }
+        "400": { description: 지도 결과에 그 번호가 없음(`invalid_request`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: 지도 결과가 없음(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/search:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -168,7 +289,7 @@ paths:
       summary: 검색하기 (SCOUT)
       description: |
         질문과 조건으로 범위를 찾습니다. 조건만 바꿔 다시 찾을 때는 앞 범위의 번호를 `base_scope_id`에 넣습니다.
-        결과는 이 탐색의 가장 최근 검색 결과로 남습니다.
+        검색할 때마다 분석이 하나 생겨 지금 분석이 됩니다. 분석 이름과 탐색 제목은 LLM이 지어 조금 뒤에 채웁니다.
       requestBody:
         required: true
         content:
@@ -189,7 +310,7 @@ paths:
         "502": { $ref: "#/components/responses/Error" }
     get:
       tags: [3. 검색·분석]
-      summary: 가장 최근 검색 결과
+      summary: 지금 분석의 검색 결과
       responses:
         "200": { description: 범위·특허 목록·통계, content: { application/json: { schema: { $ref: "#/components/schemas/SearchResult" } } } }
         "404": { description: 아직 검색 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
@@ -201,26 +322,17 @@ paths:
     get:
       tags: [3. 검색·분석]
       summary: 특허 한 건 (청구항 포함)
+      description: 특허의 `family_id`, `title_en`, `pub_type`, `pub_date`, `warnings`는 이 응답에 들어 있지 않습니다.
       responses:
         "200": { description: 특허, content: { application/json: { schema: { $ref: "./bluespot-poc-api.yaml#/components/schemas/PatentMeta" } } } }
         "404": { $ref: "#/components/responses/Error" }
-
-  /api/sessions/{session_id}/search/scopes/{scope_id}:
-    parameters:
-      - { $ref: "#/components/parameters/SessionId" }
-      - { name: scope_id, in: path, required: true, schema: { type: string } }
-    delete:
-      tags: [3. 검색·분석]
-      summary: 범위 지우기
-      responses:
-        "204": { description: 지움 }
 
   /api/sessions/{session_id}/map:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     post:
       tags: [4. 지도·블루스팟]
       summary: 지도 만들기 시작 (TELLER)
-      description: 가장 최근 검색 범위로 만듭니다. 앞에서 고른 블루스팟 번호는 지워집니다.
+      description: 지금 분석의 검색 범위로 만듭니다. 실패하거나 취소한 지도는 다시 만들 수 있고, 완성된 지도는 다시 만들 수 없습니다.
       requestBody:
         content:
           application/json:
@@ -230,7 +342,7 @@ paths:
                 resolution: { type: string, enum: [coarse, default, fine] }
       responses:
         "202": { description: 시작함, content: { application/json: { schema: { $ref: "#/components/schemas/MapProgress" } } } }
-        "409": { description: 검색 결과가 없음(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: 검색 결과가 없거나 이미 완성된 지도가 있음(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/map/progress:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     get:
@@ -238,7 +350,7 @@ paths:
       summary: 지도 진행 상황
       responses:
         "200": { description: 진행 상황, content: { application/json: { schema: { $ref: "#/components/schemas/MapProgress" } } } }
-        "404": { description: 아직 시작 전, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/map/result:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     get:
@@ -246,6 +358,7 @@ paths:
       summary: 지도 결과
       responses:
         "200": { description: 지도와 블루스팟, content: { application/json: { schema: { $ref: "#/components/schemas/MapResult" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { $ref: "#/components/responses/Error" }
   /api/sessions/{session_id}/map/cancel:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -254,13 +367,14 @@ paths:
       summary: 지도 만들기 취소
       responses:
         "204": { description: 취소함 }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/draft:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     post:
       tags: [5. 계획서]
       summary: 계획서 쓰기 시작 (DRAFTER)
-      description: 지도 결과에서 그 번호의 블루스팟을 꺼내 DRAFTER에 넘깁니다.
+      description: 지금 분석의 지도에서 그 번호의 블루스팟을 꺼내 DRAFTER에 넘깁니다. 계획서는 블루스팟마다 하나이고, 이미 쓴 계획서는 수정 요청으로 고칩니다.
       requestBody:
         required: true
         content:
@@ -273,18 +387,18 @@ paths:
       responses:
         "202": { description: 시작함, content: { application/json: { schema: { $ref: "#/components/schemas/DraftProgress" } } } }
         "400": { description: 지도 결과에 그 번호가 없음(`invalid_request`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "409": { description: 지도 결과가 없음(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: 지도 결과가 없거나 그 블루스팟의 계획서가 이미 있음(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/draft/progress:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     get:
       tags: [5. 계획서]
       summary: 계획서 진행 상황
       description: DRAFTER는 단계를 나누지 않고 상태만 줍니다.
       responses:
         "200": { description: 진행 상황, content: { application/json: { schema: { $ref: "#/components/schemas/DraftProgress" } } } }
-        "404": { description: 아직 시작 전, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/draft/result:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     get:
       tags: [5. 계획서]
       summary: 계획서
@@ -293,14 +407,16 @@ paths:
         화면은 이 글을 제목·장·목록·표로 그립니다. `markdown`이 없으면 받은 JSON을 그대로 보입니다.
       responses:
         "200": { description: 계획서, content: { application/json: { schema: { $ref: "./bluespot-poc-api.yaml#/components/schemas/DraftResult" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { $ref: "#/components/responses/Error" }
   /api/sessions/{session_id}/draft/cancel:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     post:
       tags: [5. 계획서]
       summary: 계획서 쓰기 취소
       responses:
         "204": { description: 취소함 }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/draft/revisions:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -313,7 +429,8 @@ paths:
         - 화면은 마크다운을 그린 글에서 고르므로 원문의 위치를 모릅니다. 고른 글과 그 앞뒤 글을 보내면, 백엔드가 계획서 원문(`content.markdown`)에서
           자리(`start`, `end`)를 찾아 DRAFTER에 넘깁니다. 공백과 마크다운 기호(`*`, `#`, `|` 등)는 빼고 맞춰 봅니다.
         - 고친 계획서는 새 `draft_id`의 새 작업으로 시작합니다. 진행 상황과 결과는 `/draft/progress`, `/draft/result`로 읽습니다.
-        - 앞 계획서는 바뀌지 않습니다. 화면은 같은 블루스팟의 계획서들을 버전 1, 2, 3으로 보입니다.
+        - 앞 계획서는 바뀌지 않고 앞 버전으로 남습니다(`GET …/drafts`). 버전 번호는 평가가 끝난 버전에만 붙습니다.
+        - `message`는 대화에 수정 요청(`kind: revision`)으로, `comments`는 고친 버전에 남습니다.
         - `draft_id`를 안 보내면 가장 최근 계획서를 고칩니다.
       requestBody:
         required: true
@@ -342,58 +459,86 @@ paths:
               schema: { $ref: "#/components/schemas/DraftProgress" }
         "400": { description: message와 comments가 둘 다 없음. 또는 고른 글을 계획서 원문에서 찾지 못함 }
         "404": { description: 고치려는 계획서가 없음 }
-        "409": { description: 고치려는 계획서가 아직 끝나지 않음 (not_ready) }
+        "409": { description: "고치려는 계획서가 아직 끝나지 않음(`not_ready`). 또는 평가를 받는 중이거나 마친 계획서임(`conflict`)" }
+
+  /api/sessions/{session_id}/drafts:
+    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    get:
+      tags: [5. 계획서]
+      summary: 이 탐색에서 쓴 계획서 버전 목록
+      description: 모든 분석과 블루스팟의 계획서 버전이 요청한 순서로 옵니다. 본문은 없습니다.
+      responses:
+        "200":
+          description: 버전 목록
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/DraftVersion" } }
+
+  /api/sessions/{session_id}/drafts/{draft_id}:
+    parameters:
+      - { $ref: "#/components/parameters/SessionId" }
+      - { $ref: "#/components/parameters/DraftId" }
+    get:
+      tags: [5. 계획서]
+      summary: 계획서 버전 하나와 그 평가
+      responses:
+        "200":
+          description: 계획서와, 평가를 받았으면 그 평가
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [draft]
+                properties:
+                  draft: { $ref: "./bluespot-poc-api.yaml#/components/schemas/DraftResult" }
+                  judgement: { $ref: "./bluespot-poc-api.yaml#/components/schemas/JudgeResult" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: 아직 쓰는 중이거나 실패한 계획서(`not_ready`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/judge:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     post:
       tags: [6. 평가]
       summary: 평가 시작 (JUDGE)
       description: |
-        가장 최근 계획서를 JUDGE에 넘깁니다(블루스팟은 넘기지 않습니다). 지금은 본문이 없습니다.
-        (제안) 계획서가 여러 개(블루스팟마다, 수정할 때마다 새 버전)이므로 본문에 `draft_id`를 받아 그 계획서를 평가합니다.
-        없으면 지금처럼 가장 최근 계획서입니다.
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                draft_id: { type: string, description: (제안) 평가할 계획서. 없으면 가장 최근 계획서 }
+        가장 최근 버전의 계획서를 JUDGE에 넘깁니다(블루스팟은 넘기지 않습니다). 본문은 없습니다.
+        평가는 계획서마다 한 번입니다. 실패하거나 취소한 평가만 다시 맡길 수 있습니다. 한 기준만 평가된 결과도 끝난 평가입니다.
       responses:
         "202": { description: 시작함, content: { application/json: { schema: { $ref: "#/components/schemas/JudgeProgress" } } } }
-        "409": { description: 끝난 계획서가 없음(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: 끝난 계획서가 없거나 이미 평가한 계획서임(`conflict`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/judge/progress:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     get:
       tags: [6. 평가]
       summary: 평가 진행 상황
       responses:
         "200": { description: 진행 상황, content: { application/json: { schema: { $ref: "#/components/schemas/JudgeProgress" } } } }
-        "404": { description: 아직 시작 전, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/judge/result:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     get:
       tags: [6. 평가]
       summary: 평가 결과
       description: "`content`는 엔진 명세의 `JudgeContent`입니다(최종 점수, 상태, 종합 피드백, 기준별 점수·피드백·근거). 한 기준이라도 실패하면 `final_score`가 null입니다."
       responses:
         "200": { description: 평가 결과, content: { application/json: { schema: { $ref: "./bluespot-poc-api.yaml#/components/schemas/JudgeResult" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { $ref: "#/components/responses/Error" }
   /api/sessions/{session_id}/judge/cancel:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
+    parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     post:
       tags: [6. 평가]
       summary: 평가 취소
       responses:
         "204": { description: 취소함 }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/chat:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     get:
       tags: [7. 채팅]
       summary: 채팅 기록
+      description: 채팅으로 주고받은 글만 옵니다. 대화는 탐색에 하나이고 분석이 여러 개여도 나뉘지 않습니다.
       responses:
         "200":
           description: 오간 글(오래된 것부터)
@@ -409,7 +554,7 @@ paths:
         - `done`: 끝 `{}`
         - `error`: 도중 실패 `{ "code": "chat_failed", "message": "..." }`
 
-        답은 채팅 모델(OpenAI 호환 주소, 백엔드 설정 `CHAT_LLM_URL`)이 만듭니다. 그 주소를 비워 두면 고정 문장을 답합니다(내 컴퓨터, 테스트).
+        답은 채팅 모델이 만듭니다. 채팅 모델을 연결하지 않은 서버(내 컴퓨터, 테스트)는 고정 문장을 답합니다.
       requestBody:
         required: true
         content:
@@ -422,155 +567,42 @@ paths:
       responses:
         "200": { description: 답의 조각들, content: { text/event-stream: { schema: { type: string } } } }
 
-  # ───────── 아래는 제안(아직 없음) ─────────
-
-  /api/sessions/{session_id}/search/accept:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
-    put:
-      tags: [제안]
-      summary: (제안) 건수가 많아도 이 범위로 분석하기로 함
-      description: '"그래도 이대로 분석"을 눌렀다는 기록. 지금은 브라우저 탭에만 적어 둡니다.'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [scope_id]
-              properties:
-                scope_id: { type: string }
-      responses:
-        "200": { description: 바뀐 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
-
-  /api/sessions/{session_id}/drafts:
+  /api/sessions/{session_id}/chat/records:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     get:
-      tags: [제안]
-      summary: (제안) 이 탐색에서 쓴 계획서 목록
-      description: |
-        한 탐색에서 블루스팟마다 계획서를 따로 쓰고, 수정 요청마다 새 계획서(버전)가 생깁니다.
-        지금 백엔드는 가장 최근 계획서 하나만 돌려주므로(GET .../draft/result), 화면이 받은 것을 브라우저에 쌓아 두고 있습니다
-        (bluespot-web의 shared/fake/draftShelf.ts). 이 주소가 생기면 그 가짜 저장을 바꿉니다.
+      tags: [7. 채팅]
+      summary: 대화 전부
+      description: 채팅에 더해 계획서 수정 요청, 화면이 보여 준 안내, 단추로 고른 것까지 오래된 것부터 옵니다.
       responses:
         "200":
-          description: 계획서 목록(쓴 순서)
+          description: 대화
           content:
             application/json:
-              schema:
-                type: array
-                items:
-                  type: object
-                  required: [draft_id, created_at]
-                  properties:
-                    draft_id: { type: string }
-                    spot_index: { type: integer, description: 이 계획서를 쓴 블루스팟 번호 }
-                    revised_from: { type: string, description: 수정 요청으로 나온 계획서면 고치기 전 계획서의 번호 }
-                    created_at: { type: string, format: date-time }
-                    final_score: { type: number, description: 가장 최근 평가의 최종 점수. 평가 전이면 없음 }
-
-  /api/sessions/{session_id}/drafts/{draft_id}:
-    parameters:
-      - { $ref: "#/components/parameters/SessionId" }
-      - { $ref: "#/components/parameters/DraftId" }
-    get:
-      tags: [제안]
-      summary: (제안) 계획서 하나와 그 평가
-      responses:
-        "200":
-          description: 계획서와, 평가를 받았으면 가장 최근 평가
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [draft]
-                properties:
-                  draft: { $ref: "./bluespot-poc-api.yaml#/components/schemas/DraftResult" }
-                  judgement: { $ref: "./bluespot-poc-api.yaml#/components/schemas/JudgeResult" }
-        "404": { description: 그런 계획서가 없음 }
-
-  /api/sessions/{session_id}/manage:
-    parameters: [{ $ref: "#/components/parameters/SessionId" }]
-    patch:
-      tags: [제안]
-      summary: (제안) 탐색을 고정하거나 섹션에 넣기
-      description: |
-        기록 칸에서 탐색을 오른쪽 단추로 눌렀을 때의 "고정하기", "섹션으로 옮기기".
-        지금 화면은 이 값을 브라우저에만 적어 둡니다(bluespot-web의 `shared/fake/railStore.ts`).
-        주소는 `PATCH /api/sessions/{session_id}`로 두는 것이 자연스럽고, 여기서는 이미 있는 주소와 구별하려고 따로 적었습니다.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                pinned: { type: boolean }
-                section_id: { type: [string, "null"], description: 넣을 섹션. null이면 섹션에서 뺍니다 }
-                project_id: { type: [string, "null"], description: 담을 프로젝트. null이면 프로젝트에서 뺍니다. 화면에는 아직 담는 단추가 없습니다 }
-                title: { type: string, description: 탐색 이름 바꾸기. 화면에는 아직 없습니다 }
-      responses:
-        "200": { description: 바뀐 탐색, content: { application/json: { schema: { $ref: "#/components/schemas/AnalysisSession" } } } }
-    delete:
-      tags: [제안]
-      summary: (제안) 탐색 지우기
-      description: 탐색과 그 안의 검색 결과·지도·계획서·평가·대화가 함께 사라집니다. 지금 화면은 브라우저에서 가리기만 하고 서버의 탐색은 남습니다.
-      responses:
-        "204": { description: 지움 }
-
-  /api/sections:
-    get:
-      tags: [제안]
-      summary: (제안) 내 섹션 목록
-      responses:
-        "200":
-          description: 섹션 목록(만든 순서)
-          content:
-            application/json:
-              schema: { type: array, items: { $ref: "#/components/schemas/Section" } }
+              schema: { type: array, items: { $ref: "#/components/schemas/ChatRecord" } }
     post:
-      tags: [제안]
-      summary: (제안) 섹션 만들기
+      tags: [7. 채팅]
+      summary: 안내나 선택을 대화에 남기기
+      description: 답을 만들지 않습니다. SCOUT과 채팅 모델에도 보내지 않습니다.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [name]
+              required: [kind]
               properties:
-                name: { type: string, maxLength: 40 }
+                kind: { type: string, enum: [notice, choice], description: "notice=화면이 보여 준 안내, choice=사용자가 단추로 고른 것" }
+                text: { type: string }
+                payload: { type: object, description: 그 종류에 딸린 값. 넣은 그대로 돌려줍니다 }
       responses:
-        "201": { description: 만든 섹션, content: { application/json: { schema: { $ref: "#/components/schemas/Section" } } } }
-
-  /api/sections/{section_id}:
-    parameters:
-      - { name: section_id, in: path, required: true, schema: { type: string } }
-    patch:
-      tags: [제안]
-      summary: (제안) 섹션 이름 바꾸기
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [name]
-              properties:
-                name: { type: string, maxLength: 40 }
-      responses:
-        "200": { description: 바뀐 섹션, content: { application/json: { schema: { $ref: "#/components/schemas/Section" } } } }
-    delete:
-      tags: [제안]
-      summary: (제안) 섹션 지우기
-      description: 안에 있던 탐색은 지워지지 않고 "최근"으로 돌아갑니다.
-      responses:
-        "204": { description: 지움 }
+        "201": { description: 남김 }
+        "400": { $ref: "#/components/responses/Error" }
 
   /api/projects:
     get:
-      tags: [제안]
-      summary: (제안) 내 프로젝트 목록
-      description: 프로젝트는 탐색을 묶는 큰 단위입니다. 지금 화면은 브라우저에만 저장합니다(bluespot-web의 `shared/fake/projectStore.ts`). 탐색을 프로젝트에 넣는 일은 화면에도 아직 없습니다.
+      tags: [8. 프로젝트]
+      summary: 내 프로젝트 목록
+      description: 최근에 바뀐 것부터.
       responses:
         "200":
           description: 프로젝트 목록
@@ -578,8 +610,8 @@ paths:
             application/json:
               schema: { type: array, items: { $ref: "#/components/schemas/Project" } }
     post:
-      tags: [제안]
-      summary: (제안) 프로젝트 만들기
+      tags: [8. 프로젝트]
+      summary: 프로젝트 만들기
       requestBody:
         required: true
         content:
@@ -588,16 +620,19 @@ paths:
               type: object
               required: [name]
               properties:
-                name: { type: string, maxLength: 40 }
+                name: { type: string }
+                description: { type: string, description: 설명(선택) }
       responses:
         "201": { description: 만든 프로젝트, content: { application/json: { schema: { $ref: "#/components/schemas/Project" } } } }
+        "400": { $ref: "#/components/responses/Error" }
 
   /api/projects/{project_id}:
     parameters:
-      - { name: project_id, in: path, required: true, schema: { type: string } }
+      - { name: project_id, in: path, required: true, schema: { type: string, format: uuid } }
     patch:
-      tags: [제안]
-      summary: (제안) 프로젝트 이름 바꾸기·고정
+      tags: [8. 프로젝트]
+      summary: 프로젝트 이름·설명 바꾸기, 고정
+      description: 보낸 칸만 바꿉니다.
       requestBody:
         required: true
         content:
@@ -605,15 +640,19 @@ paths:
             schema:
               type: object
               properties:
-                name: { type: string, maxLength: 40 }
+                name: { type: string }
+                description: { type: string, description: '빈 글("")을 보내면 지워집니다' }
                 pinned: { type: boolean }
       responses:
         "200": { description: 바뀐 프로젝트, content: { application/json: { schema: { $ref: "#/components/schemas/Project" } } } }
+        "404": { $ref: "#/components/responses/Error" }
     delete:
-      tags: [제안]
-      summary: (제안) 프로젝트 지우기
+      tags: [8. 프로젝트]
+      summary: 프로젝트 지우기
+      description: 안에 있던 탐색은 지워지지 않고 프로젝트에 넣지 않은 탐색으로 남습니다.
       responses:
         "204": { description: 지움 }
+        "404": { $ref: "#/components/responses/Error" }
 
 components:
   securitySchemes:
@@ -621,7 +660,7 @@ components:
       type: apiKey
       in: cookie
       name: SESSION
-      description: 로그인하면 백엔드가 주는 쿠키. 쿠키 이름은 Spring Session의 기본값을 적은 것이고 확인하지 않았습니다
+      description: 로그인하면 백엔드가 주는 쿠키. 브라우저가 알아서 저장하고 보냅니다
   parameters:
     SessionId:
       name: session_id
@@ -635,6 +674,12 @@ components:
       required: true
       description: 계획서 번호(DRAFTER가 준 번호)
       schema: { type: string }
+    SpotIndex:
+      name: spot_index
+      in: query
+      required: false
+      description: 지금 분석의 어느 블루스팟 계획서인지. 안 보내면 가장 나중에 쓰거나 고친 계획서
+      schema: { type: integer, minimum: 1 }
 
   responses:
     Error:
@@ -660,29 +705,25 @@ components:
 
     LoginUser:
       type: object
-      required: [id, email, name]
+      required: [id, email, name, role]
       properties:
         id: { type: string, format: uuid }
         email: { type: string }
         name: { type: string }
-
-    Section:
-      type: object
-      description: (제안) 기록 칸에서 탐색을 묶는 섹션
-      required: [id, name]
-      properties:
-        id: { type: string }
-        name: { type: string }
-        position: { type: integer, description: 기록 칸에서의 차례(작을수록 위) }
+        affiliation: { type: string, description: 소속. 안 적었으면 없음 }
+        role: { type: string, enum: [member, admin], description: 일반 또는 관리자 }
 
     Project:
       type: object
-      description: (제안) 탐색을 묶는 큰 단위
-      required: [id, name, pinned, updated_at]
+      description: 탐색을 묶는 큰 단위
+      required: [id, user_id, name, created_at, updated_at]
       properties:
-        id: { type: string }
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
         name: { type: string }
-        pinned: { type: boolean }
+        description: { type: string }
+        pinned_at: { type: string, format: date-time, description: 고정한 시각. 고정하지 않았으면 없음 }
+        created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
     Step:
@@ -697,55 +738,67 @@ components:
         id: { type: string, format: uuid, description: SCOUT·엔진에 가는 session_id }
         user_id: { type: string, format: uuid }
         step: { $ref: "#/components/schemas/Step" }
-        selected_spot_index: { type: integer, description: 지도 단계에서 고른 블루스팟 번호 }
-        title: { type: string, description: (제안) 탐색의 이름. 가장 최근 검색 범위의 검색어. 지금은 화면이 탐색마다 검색 결과를 읽어 얻습니다 }
-        accepted_scope_id: { type: string, description: (제안) 건수가 많아도 분석하기로 한 범위 }
-        pinned: { type: boolean, description: (제안) 기록 칸에 고정했는가 }
-        section_id: { type: string, description: (제안) 들어 있는 섹션 }
-        project_id: { type: string, description: (제안) 담긴 프로젝트 }
+        title: { type: string, description: 제목. LLM이 짓기 전이면 없음 }
+        project_id: { type: string, format: uuid, description: 담긴 프로젝트. 넣지 않았으면 없음 }
+        pinned_at: { type: string, format: date-time, description: 고정한 시각. 고정하지 않았으면 없음 }
+        last_analysis_id: { type: string, format: uuid, description: 지금 분석(마지막으로 보던 분석). 검색 전이면 없음 }
+        selected_spot_index: { type: integer, description: 지금 분석의 지도에서 고른 블루스팟 번호 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    Analysis:
+      type: object
+      description: 검색 한 번으로 생긴 분석
+      required: [id, topic, conditions, patent_count, scope_id, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        parent_id: { type: string, format: uuid, description: 이 분석을 만들 때 보고 있던 분석. 맨 위 분석이면 없음 }
+        name: { type: string, description: 이름. LLM이 짓기 전이면 없음(그동안 topic을 보이면 됩니다) }
+        topic: { type: string, description: 검색 주제 }
+        conditions: { type: array, items: { $ref: "./bluespot-poc-api.yaml#/components/schemas/Condition" } }
+        patent_count: { type: integer }
+        scope_id: { type: string, description: SCOUT이 준 범위 번호 }
+        created_at: { type: string, format: date-time }
+        map_id: { type: string, description: 완성된 지도의 번호. 아직 없으면 없음 }
+
+    DraftVersion:
+      type: object
+      description: 계획서 버전 하나(본문 없이)
+      required: [draft_id, analysis_id, spot_index, title, status, created_at, comments]
+      properties:
+        draft_id: { type: string, description: DRAFTER가 준 번호 }
+        analysis_id: { type: string, format: uuid }
+        spot_index: { type: integer, description: 이 계획서를 쓴 블루스팟 번호 }
+        title: { type: string, description: 계획서 제목(블루스팟의 제목) }
+        status: { type: string, enum: [before_judge, judged], description: 평가 전 또는 평가 끝 }
+        version_no: { type: integer, description: 버전 번호. 평가가 끝난 버전에만 있음 }
+        final_score: { type: number, description: 최종 점수. 평가 전이거나 한 기준만 평가됐으면 없음 }
+        revised_from: { type: string, description: 수정 요청으로 나온 버전이면 고치기 전 계획서의 번호 }
+        created_at: { type: string, format: date-time, description: 쓰기나 수정을 요청한 시각 }
+        saved_at: { type: string, format: date-time, description: 저장한 시각. 쓰는 중이거나 실패했으면 없음 }
+        comments:
+          type: array
+          description: 이 버전을 요청할 때 단 코멘트(보낸 순서)
+          items:
+            type: object
+            required: [start, end, selected_text, comment]
+            properties:
+              start: { type: integer, description: 고치기 전 계획서 원문에서의 시작 위치 }
+              end: { type: integer }
+              selected_text: { type: string }
+              comment: { type: string }
 
     SearchResult:
       type: object
       required: [scope, patents, stats]
+      description: |
+        특허의 `family_id`, `title_en`, `pub_type`, `pub_date`와 SCOUT의 `warnings`, `search`는 이 응답에 들어 있지 않습니다.
       properties:
         scope: { $ref: "./bluespot-poc-api.yaml#/components/schemas/Scope" }
         patents:
           type: array
           items: { $ref: "./bluespot-poc-api.yaml#/components/schemas/PatentMeta" }
         stats: { $ref: "./bluespot-poc-api.yaml#/components/schemas/ScopeStats" }
-        suggestions: { $ref: "#/components/schemas/ScopeSuggestions" }
-
-    ScopeSuggestions:
-      type: object
-      description: |
-        (제안) 건수가 블루스팟을 찾기에 너무 많거나 적을 때의 범위 후보. 지금은 없어서, 화면이 임시 후보 세 개와
-        건수 비율을 적어 두고 씁니다. 기준(임시)은 800~5,000건.
-      required: [reason]
-      properties:
-        reason: { type: string, enum: [too_many, too_few] }
-        topics:
-          type: array
-          description: 주제로 좁히기·넓히기. 그대로 검색어로 씁니다
-          items:
-            type: object
-            required: [query, estimated_count]
-            properties:
-              query: { type: string }
-              estimated_count: { type: integer }
-        conditions:
-          type: array
-          description: 조건으로 좁히기·넓히기
-          items:
-            type: object
-            required: [label, estimated_count, conditions]
-            properties:
-              label: { type: string, description: '화면에 보일 말. 예: "2021년 이후만"' }
-              estimated_count: { type: integer }
-              conditions:
-                type: array
-                items: { $ref: "./bluespot-poc-api.yaml#/components/schemas/ConditionInput" }
 
     JobProgress:
       type: object
@@ -761,6 +814,14 @@ components:
           required: [map_id]
           properties:
             map_id: { type: string }
+            error:
+              type: string
+              enum: [insufficient_data, vector_spec_mismatch, internal_error]
+              description: |
+                실패했을 때의 이유. 코드가 그대로 오므로 화면에서 사람이 읽을 문장으로 바꿔 보입니다.
+                - `insufficient_data`: 지도에 넣을 수 있는 특허가 100건보다 적음. 범위를 넓혀 다시 검색하면 됩니다
+                - `vector_spec_mismatch`: 특허 벡터의 규격이 TELLER와 맞지 않음
+                - `internal_error`: 그 밖의 오류
             stage:
               type: string
               description: |
@@ -783,6 +844,13 @@ components:
           required: [judgement_id]
           properties:
             judgement_id: { type: string }
+            error:
+              type: string
+              enum: [evidence_search_failed, internal_error]
+              description: |
+                실패했을 때의 이유. 코드가 그대로 옵니다.
+                - `evidence_search_failed`: 근거 특허·논문을 찾는 검색 자체가 실패함
+                - `internal_error`: 그 밖의 오류
 
     MapResult:
       description: TELLER의 지도 결과 그대로. 블루스팟마다 제목(`title_ko`)이 옵니다.
@@ -795,8 +863,17 @@ components:
         role: { type: string, enum: [user, assistant] }
         text: { type: string }
         at: { type: string, format: date-time }
-        kind: { type: string, description: "(제안) 글이 아닌 것의 종류. 범위 조정 안내, 결과물 카드, 묻는 줄 등" }
-        payload: { type: object, description: (제안) 그 종류에 딸린 값 }
+
+    ChatRecord:
+      type: object
+      required: [role, text, at, kind]
+      properties:
+        role: { type: string, enum: [user, assistant] }
+        text: { type: string }
+        at: { type: string, format: date-time }
+        kind: { type: string, enum: [chat, revision, notice, choice], description: "chat=채팅, revision=계획서 수정 요청, notice=화면의 안내, choice=단추로 고른 것" }
+        draft_id: { type: string, description: 수정 요청이면 고친 계획서의 번호 }
+        payload: { type: object, description: 그 종류에 딸린 값 }
 
 security:
   - cookieSession: []
