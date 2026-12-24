@@ -119,7 +119,7 @@ paths:
         - 영문 키워드 검색과 한국어 원문 키워드 검색을 함께 합니다. 한국어 원문 검색은 영문 제목·초록이 없는 한국 특허를 찾기 위한 것입니다.
         - 조건은 `conditions`(기간, 국가)만 씁니다. 문장에 나라·기간·기업 이름이 있어도 조건으로 쓰지 않고, 기업 이름이 있었으면 `warnings`에 적습니다.
         - 특허 단위는 패밀리입니다. 패밀리마다 한 줄이고, 보이는 공보(`patent_id`)는 패밀리 대표 공보가 조건 국가에 맞으면 그것, 아니면 조건 국가 공보 중 등록 공보, 그다음 최근 공보입니다.
-        - 범위에는 관련도 순으로 최대 1,000건을 넣습니다. 검색에 맞은 특허가 더 많으면 `warnings`에 전체 건수를 적습니다.
+        - 범위에는 검색과 조건에 맞은 특허를 모두 관련도 순으로 넣습니다. 건수 상한은 없습니다.
         - 질의 분석 LLM을 쓸 수 없으면 503 `unavailable`, 요청이 몰리면 503 `busy`.
         - 결과가 덜 좋아진 경우(예: 한국어 원문 검색 실패)는 200으로 주고 `warnings`에 이유를 적습니다.
       x-caller: [backend]
@@ -162,7 +162,7 @@ paths:
                   conditions:
                   - {key: priority_year, label: 기간, value_text: 2020년 이후, value: {from: 2020}}
                   - {key: country, label: 국가, value_text: 한국, value: [KR]}
-                  patent_count: 1000
+                  patent_count: 1620
                   created_at: '2026-12-23T07:35:15.011682+00:00'
                 patents:
                 - patent_id: KR102456789B1
@@ -183,15 +183,14 @@ paths:
                   abstract: 저전력 NPU에서 연산 순서를 조정해 전력 소모를 줄이는 방법...
                   source_url: https://patents.google.com/patent/KR102456789B1/en
                 stats:
-                  patent_count: 1000
-                  family_count: 1000
-                  by_year: [{key: '2020', count: 164}, {key: '2021', count: 192}]
-                  by_country: [{key: KR, count: 1000}]
-                  by_ipc: [{key: G06N, count: 748}, {key: G06F, count: 375}]
-                  by_applicant: [{key: 삼성전자주식회사, count: 103}, {key: 한국전자통신연구원, count: 35}]
-                warnings:
-                - 주제와 조건에 맞는 특허 6,786건 중 관련도 상위 1,000건만 범위에 넣음
-                search: {backend: gb10, cache_hit: false, mode: keyword, keyword_matched: 6786, korean_hits: 179, scope_cap: 1000, llm_ms: 1650, db_ms: 160, total_ms: 1900}
+                  patent_count: 1620
+                  family_count: 1620
+                  by_year: [{key: '2020', count: 265}, {key: '2021', count: 311}]
+                  by_country: [{key: KR, count: 1620}]
+                  by_ipc: [{key: G06N, count: 1212}, {key: G06F, count: 608}]
+                  by_applicant: [{key: 삼성전자주식회사, count: 167}, {key: 한국전자통신연구원, count: 57}]
+                warnings: []
+                search: {backend: gb10, cache_hit: false, mode: keyword, keyword_matched: 1502, korean_hits: 179, llm_ms: 1650, db_ms: 160, total_ms: 1900}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
@@ -1132,7 +1131,7 @@ components:
         stats: {$ref: '#/components/schemas/ScopeStats'}
         warnings:
           type: array
-          description: 결과가 덜 좋아진 이유나 알릴 것(범위 상한에 걸림, 문장의 기업 이름을 조건으로 쓰지 않음 등). 비어 있으면 정상.
+          description: 결과가 덜 좋아진 이유나 알릴 것(한국어 원문 검색 실패, 문장의 기업 이름을 조건으로 쓰지 않음 등). 비어 있으면 정상.
           items: {type: string}
         search: {$ref: '#/components/schemas/SearchInfo'}
 
@@ -1146,7 +1145,6 @@ components:
         keyword_matched: {type: [integer, 'null'], description: 영문 키워드 검색에 맞은 전체 특허 수}
         korean_hits: {type: [integer, 'null'], description: 한국어 원문 검색으로 찾은 수(문장에 한글이 없으면 null)}
         relax_level: {type: [integer, 'null'], description: 결과가 너무 적어 검색어 조건을 푼 단계(0이면 풀지 않음)}
-        scope_cap: {type: integer, description: 범위에 넣는 최대 특허 수}
         llm_ms: {type: integer}
         db_ms: {type: integer}
         total_ms: {type: integer}
