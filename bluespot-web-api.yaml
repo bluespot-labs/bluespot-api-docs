@@ -1,7 +1,7 @@
 openapi: 3.1.0
 
 info:
-  title: BlueSpot 화면 ↔ 백엔드 API 명세 (초안)
+  title: BlueSpot 화면 ↔ 백엔드 API 명세
   version: 0.1.0
   summary: 프론트(bluespot-web)가 백엔드(bluespot-api)를 부르는 주소
   description: |
@@ -9,8 +9,8 @@ info:
     `bluespot-poc-api.yaml`에 있고, 겹치는 모양(특허, 범위, 지도 결과 등)은 그 문서의 것을 그대로 가리킵니다.
 
     ## 읽는 법
-    - 여기 있는 주소는 모두 **지금 백엔드 코드에 있는 주소**입니다(`backend/…/*Controller.kt`).
-    - 이미 있는 응답에 더하자고 제안하는 칸은 설명 앞에 **(제안)** 이라고 적었습니다.
+    - 태그 번호는 사용자가 쓰는 순서입니다. 로그인하고, 탐색을 만들어 검색·분석, 지도, 계획서, 평가로 이어집니다.
+    - 지금 분석, 버전 같은 말의 뜻은 아래 "탐색 하나의 구조"에 있습니다.
 
     ## 탐색 하나의 구조
     - 사용자 → 프로젝트 → 탐색(세션) → 분석 → 지도 → 블루스팟(최대 5개) → 계획서 → 버전 → 코멘트. 프로젝트에 넣지 않은 탐색도 있습니다.
@@ -25,13 +25,14 @@ info:
     - 로그인은 쿠키(서버 세션)입니다. 가입·로그인 말고는 모두 로그인이 필요하고, 안 돼 있으면 `401 unauthorized`입니다.
     - 요청과 응답의 칸 이름은 snake_case이고, 값이 없는 칸은 응답에서 빠집니다. 다만 엔진이 준 `content` 안의 값은 받은 그대로라 null도 그대로 옵니다(예: 평가의 `final_score`).
     - 남의 세션은 없는 것처럼 `404 not_found`로 답합니다.
+    - SCOUT·엔진을 부르는 주소는 그쪽에 문제가 있으면 `502`(`upstream_error`, `upstream_unreachable`, `upstream_invalid_response`)나 `504 upstream_timeout`으로 답합니다.
     - 오류는 모두 `{ "code": "...", "message": "..." }` 모양입니다. `code` 목록은 아래 Error에 있습니다.
 
     ## 오래 걸리는 일(지도·계획서·평가)의 흐름
     1. 시작 `POST` → `202`와 작업 번호
     2. 진행 상황 `GET …/progress` (화면이 2초마다 묻습니다). 시작 전이면 `404 not_found`
-    3. 결과 `GET …/result`. 끝나기 전이면 `409 not_ready`, 실패·취소로 끝났으면 `409 job_failed`
-    4. 도중 취소 `POST …/cancel`
+    3. 결과 `GET …/result`. 끝나기 전이면 `409 not_ready`, 실패·취소로 끝났으면 `409 job_failed`, 시작 전이면 `404 not_found`
+    4. 도중 취소 `POST …/cancel`. 시작 전이면 `404 not_found`, 이미 끝난 일이면 아무 일 없이 `204`
 
 servers:
   - url: http://localhost:8080
@@ -321,6 +322,7 @@ paths:
     get:
       tags: [3. 검색·분석]
       summary: 특허 한 건 (청구항 포함)
+      description: 특허의 `family_id`, `title_en`, `pub_type`, `pub_date`, `warnings`는 이 응답에 들어 있지 않습니다.
       responses:
         "200": { description: 특허, content: { application/json: { schema: { $ref: "./bluespot-poc-api.yaml#/components/schemas/PatentMeta" } } } }
         "404": { $ref: "#/components/responses/Error" }
@@ -348,7 +350,7 @@ paths:
       summary: 지도 진행 상황
       responses:
         "200": { description: 진행 상황, content: { application/json: { schema: { $ref: "#/components/schemas/MapProgress" } } } }
-        "404": { description: 아직 시작 전, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/map/result:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
     get:
@@ -356,6 +358,7 @@ paths:
       summary: 지도 결과
       responses:
         "200": { description: 지도와 블루스팟, content: { application/json: { schema: { $ref: "#/components/schemas/MapResult" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { $ref: "#/components/responses/Error" }
   /api/sessions/{session_id}/map/cancel:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -364,6 +367,7 @@ paths:
       summary: 지도 만들기 취소
       responses:
         "204": { description: 취소함 }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/draft:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -392,7 +396,7 @@ paths:
       description: DRAFTER는 단계를 나누지 않고 상태만 줍니다.
       responses:
         "200": { description: 진행 상황, content: { application/json: { schema: { $ref: "#/components/schemas/DraftProgress" } } } }
-        "404": { description: 아직 시작 전, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/draft/result:
     parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     get:
@@ -403,6 +407,7 @@ paths:
         화면은 이 글을 제목·장·목록·표로 그립니다. `markdown`이 없으면 받은 JSON을 그대로 보입니다.
       responses:
         "200": { description: 계획서, content: { application/json: { schema: { $ref: "./bluespot-poc-api.yaml#/components/schemas/DraftResult" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { $ref: "#/components/responses/Error" }
   /api/sessions/{session_id}/draft/cancel:
     parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
@@ -411,6 +416,7 @@ paths:
       summary: 계획서 쓰기 취소
       responses:
         "204": { description: 취소함 }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/draft/revisions:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -507,7 +513,7 @@ paths:
       summary: 평가 진행 상황
       responses:
         "200": { description: 진행 상황, content: { application/json: { schema: { $ref: "#/components/schemas/JudgeProgress" } } } }
-        "404": { description: 아직 시작 전, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/sessions/{session_id}/judge/result:
     parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
     get:
@@ -516,6 +522,7 @@ paths:
       description: "`content`는 엔진 명세의 `JudgeContent`입니다(최종 점수, 상태, 종합 피드백, 기준별 점수·피드백·근거). 한 기준이라도 실패하면 `final_score`가 null입니다."
       responses:
         "200": { description: 평가 결과, content: { application/json: { schema: { $ref: "./bluespot-poc-api.yaml#/components/schemas/JudgeResult" } } } }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { $ref: "#/components/responses/Error" }
   /api/sessions/{session_id}/judge/cancel:
     parameters: [{ $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/SpotIndex" }]
@@ -524,6 +531,7 @@ paths:
       summary: 평가 취소
       responses:
         "204": { description: 취소함 }
+        "404": { description: 아직 시작 전(`not_found`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/sessions/{session_id}/chat:
     parameters: [{ $ref: "#/components/parameters/SessionId" }]
@@ -546,7 +554,7 @@ paths:
         - `done`: 끝 `{}`
         - `error`: 도중 실패 `{ "code": "chat_failed", "message": "..." }`
 
-        답은 채팅 모델(OpenAI 호환 주소, 백엔드 설정 `CHAT_LLM_URL`)이 만듭니다. 그 주소를 비워 두면 고정 문장을 답합니다(내 컴퓨터, 테스트).
+        답은 채팅 모델이 만듭니다. 채팅 모델을 연결하지 않은 서버(내 컴퓨터, 테스트)는 고정 문장을 답합니다.
       requestBody:
         required: true
         content:
@@ -652,7 +660,7 @@ components:
       type: apiKey
       in: cookie
       name: SESSION
-      description: 로그인하면 백엔드가 주는 쿠키. 쿠키 이름은 Spring Session의 기본값을 적은 것이고 확인하지 않았습니다
+      description: 로그인하면 백엔드가 주는 쿠키. 브라우저가 알아서 저장하고 보냅니다
   parameters:
     SessionId:
       name: session_id
@@ -783,43 +791,14 @@ components:
     SearchResult:
       type: object
       required: [scope, patents, stats]
+      description: |
+        특허의 `family_id`, `title_en`, `pub_type`, `pub_date`와 SCOUT의 `warnings`, `search`는 이 응답에 들어 있지 않습니다.
       properties:
         scope: { $ref: "./bluespot-poc-api.yaml#/components/schemas/Scope" }
         patents:
           type: array
           items: { $ref: "./bluespot-poc-api.yaml#/components/schemas/PatentMeta" }
         stats: { $ref: "./bluespot-poc-api.yaml#/components/schemas/ScopeStats" }
-        suggestions: { $ref: "#/components/schemas/ScopeSuggestions" }
-
-    ScopeSuggestions:
-      type: object
-      description: |
-        (제안) 건수가 블루스팟을 찾기에 너무 많거나 적을 때의 범위 후보. 지금은 없어서, 화면이 임시 후보 세 개와
-        건수 비율을 적어 두고 씁니다. 기준(임시)은 800~5,000건.
-      required: [reason]
-      properties:
-        reason: { type: string, enum: [too_many, too_few] }
-        topics:
-          type: array
-          description: 주제로 좁히기·넓히기. 그대로 검색어로 씁니다
-          items:
-            type: object
-            required: [query, estimated_count]
-            properties:
-              query: { type: string }
-              estimated_count: { type: integer }
-        conditions:
-          type: array
-          description: 조건으로 좁히기·넓히기
-          items:
-            type: object
-            required: [label, estimated_count, conditions]
-            properties:
-              label: { type: string, description: '화면에 보일 말. 예: "2021년 이후만"' }
-              estimated_count: { type: integer }
-              conditions:
-                type: array
-                items: { $ref: "./bluespot-poc-api.yaml#/components/schemas/ConditionInput" }
 
     JobProgress:
       type: object
@@ -835,6 +814,14 @@ components:
           required: [map_id]
           properties:
             map_id: { type: string }
+            error:
+              type: string
+              enum: [insufficient_data, vector_spec_mismatch, internal_error]
+              description: |
+                실패했을 때의 이유. 코드가 그대로 오므로 화면에서 사람이 읽을 문장으로 바꿔 보입니다.
+                - `insufficient_data`: 지도에 넣을 수 있는 특허가 100건보다 적음. 범위를 넓혀 다시 검색하면 됩니다
+                - `vector_spec_mismatch`: 특허 벡터의 규격이 TELLER와 맞지 않음
+                - `internal_error`: 그 밖의 오류
             stage:
               type: string
               description: |
@@ -857,6 +844,13 @@ components:
           required: [judgement_id]
           properties:
             judgement_id: { type: string }
+            error:
+              type: string
+              enum: [evidence_search_failed, internal_error]
+              description: |
+                실패했을 때의 이유. 코드가 그대로 옵니다.
+                - `evidence_search_failed`: 근거 특허·논문을 찾는 검색 자체가 실패함
+                - `internal_error`: 그 밖의 오류
 
     MapResult:
       description: TELLER의 지도 결과 그대로. 블루스팟마다 제목(`title_ko`)이 옵니다.
